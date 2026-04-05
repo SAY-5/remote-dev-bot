@@ -67,6 +67,7 @@ GIT_USERNAME = (
 # Sentinels for top-level cleanup handler
 _branch_created: str | None = None  # set as soon as branch is known
 _pr_created: bool = False            # set when any PR (draft or real) is successfully created
+_no_op_resolved: bool = False        # set when agent resolves with no_op=True
 _issue_title: str = ""               # set after issue/PR context is fetched
 
 # --- Utilities ---
@@ -705,7 +706,9 @@ TOOLS = [
             "description": (
                 "Signal completion of the task. "
                 "Always call this when done, whether the task succeeded or not. "
-                "For issue triggers with success=True, provide pr_title and pr_body."
+                "For issue triggers with success=True, provide pr_title and pr_body. "
+                "If you investigated and determined no changes are needed, "
+                "set no_op=True with success=True — no PR will be created."
             ),
             "parameters": {
                 "type": "object",
@@ -743,6 +746,16 @@ TOOLS = [
                             "3-5 sentence summary of the approach taken, key decisions made, "
                             "any interesting paths explored or dead ends hit. "
                             "This appears in the PR description."
+                        ),
+                    },
+                    "no_op": {
+                        "type": "boolean",
+                        "description": (
+                            "Set to true when you investigated the issue and determined "
+                            "no code changes are needed (e.g., the feature already exists, "
+                            "the bug is not reproducible, or the request is already satisfied). "
+                            "When true, no PR is created; a comment is posted explaining "
+                            "the finding. Use with success=True."
                         ),
                     },
                 },
@@ -940,10 +953,13 @@ def build_cost_table():
     return "\n".join(lines)
 
 
-def write_status(success, explanation):
+def write_status(success, explanation, no_op=False):
     """Write resolve status to /tmp/resolve_status.json."""
+    data = {"success": success, "explanation": explanation}
+    if no_op:
+        data["no_op"] = True
     with open("/tmp/resolve_status.json", "w") as f:
-        json.dump({"success": success, "explanation": explanation}, f)
+        json.dump(data, f)
 
 
 def write_usage(input_tokens, output_tokens, cost, iterations,
@@ -1537,6 +1553,7 @@ def main():
 
     success = finish_args.get("success", False)
     explanation = finish_args.get("explanation", "")
+    no_op = finish_args.get("no_op", False)
     pr_title = finish_args.get("pr_title") or f"Fix for issue #{ISSUE_NUMBER}"
     pr_body = finish_args.get("pr_body") or ""
 
@@ -1544,7 +1561,39 @@ def main():
     if conv_summary:
         pr_body = f"## Summary\n\n{conv_summary}\n\n---\n\n{pr_body}"
 
-    write_status(success, explanation)
+    write_status(success, explanation, no_op=no_op)
+
+    # No-op: agent investigated and intentionally decided no changes are needed.
+    # Post a comment explaining the finding and skip PR creation entirely.
+    if no_op and success:
+        global _no_op_resolved
+        _no_op_resolved = True
+        print(f"No-op resolution: {explanation}")
+        try:
+            model_header = f"🤖 **Model:** `{ALIAS}` (`{LLM_MODEL}`)" if ALIAS else ""
+            cost_section = build_cost_table()
+            parts = []
+            if model_header:
+                parts.append(model_header)
+                parts.append("")
+            parts.append("### ✅ No changes needed")
+            parts.append("")
+            parts.append(explanation)
+            if cost_section:
+                parts.append(cost_section)
+            comment_body = "\n".join(parts)
+            comment_file = "/tmp/rdb_noop_comment.txt"
+            with open(comment_file, "w") as f:
+                f.write(comment_body)
+            run(
+                f"gh issue comment {ISSUE_NUMBER} --repo {GITHUB_REPO} --body-file {comment_file}",
+                timeout=30,
+            )
+            print("Posted no-op comment")
+            open("/tmp/cost_embedded", "w").write("cost in no-op comment\n")
+        except Exception as e:
+            print(f"Could not post no-op comment: {e}")
+        return
 
     if success:
         if ISSUE_TYPE == "issue":
@@ -1617,7 +1666,7 @@ def _cleanup():
     """Best-effort: create draft PR if the agent terminated without creating one.
 
     Only runs when on_failure: draft is set."""
-    if not _pr_created and _branch_created and ISSUE_TYPE == "issue" and ON_FAILURE == "draft":
+    if not _pr_created and not _no_op_resolved and _branch_created and ISSUE_TYPE == "issue" and ON_FAILURE == "draft":
         try:
             remote_exists = bool(run(
                 f"git ls-remote --heads origin {_branch_created}",
