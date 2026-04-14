@@ -207,6 +207,13 @@ def test_parse_args_max_iterations():
     assert parse_args(["max_iterations=50"]) == {"max_iterations": 50}
 
 
+def test_parse_args_design_rounds():
+    """design_rounds should be parsed as int."""
+    assert parse_args(["design_rounds = 2"]) == {"design_rounds": 2}
+    assert parse_args(["design rounds = 1"]) == {"design_rounds": 1}
+    assert parse_args(["design-rounds=2"]) == {"design_rounds": 2}
+
+
 def test_parse_args_branch():
     """branch should be parsed as str."""
     assert parse_args(["branch = design/gemini"]) == {"branch": "design/gemini"}
@@ -1453,6 +1460,124 @@ class TestWorkshopConfig:
             assert m["id"]  # not empty
 
 
+# --- review mode council ---
+
+
+class TestReviewCouncil:
+    """Tests for council = true inline arg on review mode."""
+
+    @pytest.fixture
+    def review_council_config_dir(self, tmp_path):
+        """Create a temp dir with config that includes review mode with council list."""
+        config = {
+            "default_model": "claude-small",
+            "models": {
+                "claude-small": {"id": "anthropic/claude-sonnet-4-20250514"},
+                "gpt-small": {"id": "openai/gpt-4o-mini"},
+                "gemini-small": {"id": "gemini/gemini-2.5-flash"},
+            },
+            "modes": {
+                "resolve": {},
+                "review": {
+                    "max_iterations": 10,
+                    "council": ["claude-small", "gpt-small", "gemini-small"],
+                },
+            },
+            "agent": {
+                "max_iterations": 50,
+                "pr_type": "ready",
+            },
+        }
+        base_path = str(tmp_path / "base.yaml")
+        with open(base_path, "w") as f:
+            yaml.dump(config, f)
+        return tmp_path, base_path
+
+    def test_review_without_council_has_no_council_models(self, review_council_config_dir):
+        """Without council=true, review mode does not emit council_models."""
+        tmp_path, base_path = review_council_config_dir
+        result = resolve_config(base_path, "nonexistent.yaml", "review")
+        assert "council_models" not in result
+
+    def test_review_with_council_true_emits_council_models(self, review_council_config_dir):
+        """With council=true, review mode emits council_models."""
+        tmp_path, base_path = review_council_config_dir
+        result = resolve_config(
+            base_path, "nonexistent.yaml", "review",
+            args={"council": True},
+        )
+        assert "council_models" in result
+
+    def test_review_council_uses_explicit_list(self, review_council_config_dir):
+        """With council=true, the explicit council list from config is used."""
+        tmp_path, base_path = review_council_config_dir
+        result = resolve_config(
+            base_path, "nonexistent.yaml", "review",
+            args={"council": True},
+        )
+        aliases = [m["alias"] for m in result["council_models"]]
+        assert aliases == ["claude-small", "gpt-small", "gemini-small"]
+
+    def test_review_council_defaults_to_all_models_when_no_explicit_list(self, tmp_path):
+        """When council=true but no council list in config, falls back to all models."""
+        config = {
+            "default_model": "claude-small",
+            "models": {
+                "claude-small": {"id": "anthropic/claude-sonnet-4-20250514"},
+                "gpt-small": {"id": "openai/gpt-4o-mini"},
+            },
+            "modes": {
+                "resolve": {},
+                "review": {"max_iterations": 10},
+            },
+            "agent": {"max_iterations": 50, "pr_type": "ready"},
+        }
+        base_path = str(tmp_path / "base.yaml")
+        with open(base_path, "w") as f:
+            yaml.dump(config, f)
+        result = resolve_config(
+            base_path, "nonexistent.yaml", "review",
+            args={"council": True},
+        )
+        aliases = [m["alias"] for m in result["council_models"]]
+        assert "claude-small" in aliases
+        assert "gpt-small" in aliases
+
+    def test_review_council_models_have_id(self, review_council_config_dir):
+        """Each council model entry has both alias and id."""
+        tmp_path, base_path = review_council_config_dir
+        result = resolve_config(
+            base_path, "nonexistent.yaml", "review",
+            args={"council": True},
+        )
+        for m in result["council_models"]:
+            assert "alias" in m
+            assert "id" in m
+            assert m["id"]
+
+    def test_review_council_false_does_not_emit_council_models(self, review_council_config_dir):
+        """Explicitly setting council=false does not emit council_models."""
+        tmp_path, base_path = review_council_config_dir
+        result = resolve_config(
+            base_path, "nonexistent.yaml", "review",
+            args={"council": False},
+        )
+        assert "council_models" not in result
+
+    def test_council_inline_arg_parsed_from_string(self):
+        """council = true is parseable as a bool inline arg."""
+        lines = ["council = true"]
+        args = parse_args(lines)
+        assert args.get("council") is True
+
+    def test_council_inline_arg_false_parsed(self):
+        """council = false is parseable as bool False."""
+        lines = ["council = false"]
+        args = parse_args(lines)
+        assert args.get("council") is False
+
+
+
 # --- model-level extra_instructions ---
 
 
@@ -1579,3 +1704,282 @@ class TestModelExtraInstructions:
 
         content = output_file.read_text()
         assert "model_extra_instructions=" not in content
+
+
+# --- resolve_config: delegate mode ---
+
+
+class TestDelegateConfig:
+    """Tests for delegate mode configuration."""
+
+    @pytest.fixture
+    def delegate_config_dir(self, tmp_path):
+        """Create a temp dir with config that includes delegate mode."""
+        config = {
+            "default_model": "claude-small",
+            "models": {
+                "claude-small": {"id": "anthropic/claude-sonnet-4-20250514"},
+                "claude-large": {"id": "anthropic/claude-opus-4-6"},
+                "gpt-small": {"id": "openai/gpt-4o-mini"},
+                "gemini-small": {"id": "gemini/gemini-2.5-flash"},
+            },
+            "modes": {
+                "resolve": {},
+                "delegate": {
+                    "default_model": "claude-small",
+                    "max_iterations": 15,
+                    "council": ["claude-small", "gpt-small", "gemini-small"],
+                },
+            },
+            "agent": {
+                "max_iterations": 50,
+                "pr_type": "ready",
+            },
+        }
+        base_path = str(tmp_path / "base.yaml")
+        with open(base_path, "w") as f:
+            yaml.dump(config, f)
+        return tmp_path, base_path
+
+    def test_delegate_mode_basic(self, delegate_config_dir):
+        """Delegate mode is recognized with correct defaults."""
+        tmp_path, base_path = delegate_config_dir
+        result = resolve_config(base_path, "nonexistent.yaml", "delegate")
+        assert result["mode"] == "delegate"
+        assert result["alias"] == "claude-small"
+        assert result["model"] == "anthropic/claude-sonnet-4-20250514"
+
+    def test_delegate_mode_with_model(self, delegate_config_dir):
+        """Delegate mode accepts explicit model alias."""
+        tmp_path, base_path = delegate_config_dir
+        result = resolve_config(base_path, "nonexistent.yaml", "delegate-claude-large")
+        assert result["mode"] == "delegate"
+        assert result["alias"] == "claude-large"
+        assert result["model"] == "anthropic/claude-opus-4-6"
+
+    def test_delegate_max_iterations(self, delegate_config_dir):
+        """Delegate mode outputs delegate_max_iterations."""
+        tmp_path, base_path = delegate_config_dir
+        result = resolve_config(base_path, "nonexistent.yaml", "delegate")
+        assert result["delegate_max_iterations"] == 15
+
+    def test_delegate_max_iterations_override_via_args(self, delegate_config_dir):
+        """Inline args override delegate max_iterations."""
+        tmp_path, base_path = delegate_config_dir
+        result = resolve_config(
+            base_path, "nonexistent.yaml", "delegate",
+            args={"max_iterations": 25},
+        )
+        assert result["delegate_max_iterations"] == 25
+
+    def test_delegate_design_rounds_default(self, delegate_config_dir):
+        """Delegate mode defaults design_rounds to 1."""
+        tmp_path, base_path = delegate_config_dir
+        result = resolve_config(base_path, "nonexistent.yaml", "delegate")
+        assert result["design_rounds"] == 1
+
+    def test_delegate_design_rounds_from_mode_config(self, delegate_config_dir):
+        """Delegate mode respects design_rounds set in mode config."""
+        tmp_path, base_path = delegate_config_dir
+        with open(base_path) as f:
+            config = yaml.safe_load(f)
+        config["modes"]["delegate"]["design_rounds"] = 2
+        with open(base_path, "w") as f:
+            yaml.dump(config, f)
+        result = resolve_config(base_path, "nonexistent.yaml", "delegate")
+        assert result["design_rounds"] == 2
+
+    def test_delegate_design_rounds_override_via_args(self, delegate_config_dir):
+        """Inline args override delegate design_rounds."""
+        tmp_path, base_path = delegate_config_dir
+        result = resolve_config(
+            base_path, "nonexistent.yaml", "delegate",
+            args={"design_rounds": 2},
+        )
+        assert result["design_rounds"] == 2
+
+    def test_delegate_design_rounds_arg_beats_mode_config(self, delegate_config_dir):
+        """Inline args take precedence over mode config for design_rounds."""
+        tmp_path, base_path = delegate_config_dir
+        with open(base_path) as f:
+            config = yaml.safe_load(f)
+        config["modes"]["delegate"]["design_rounds"] = 2
+        with open(base_path, "w") as f:
+            yaml.dump(config, f)
+        result = resolve_config(
+            base_path, "nonexistent.yaml", "delegate",
+            args={"design_rounds": 1},
+        )
+        assert result["design_rounds"] == 1
+
+    def test_design_rounds_not_emitted_for_non_delegate(self, delegate_config_dir):
+        """design_rounds is only emitted in delegate mode."""
+        tmp_path, base_path = delegate_config_dir
+        result = resolve_config(base_path, "nonexistent.yaml", "resolve")
+        assert "design_rounds" not in result
+
+    # --- design_rounds validation ---
+    #
+    # Only 1 and 2 are defined. Values outside that range must raise
+    # ValueError rather than silently getting clamped or ignored:
+    # run_delegate's branch is `if design_rounds >= 2`, so a user who
+    # types `design_rounds = 3` used to get the same behavior as 2 with
+    # no signal that the extra round they asked for doesn't exist.
+
+    def test_delegate_design_rounds_3_rejected(self, delegate_config_dir):
+        """design_rounds=3 raises ValueError — no third round is defined."""
+        tmp_path, base_path = delegate_config_dir
+        with pytest.raises(ValueError, match="design_rounds must be 1 or 2"):
+            resolve_config(
+                base_path, "nonexistent.yaml", "delegate",
+                args={"design_rounds": 3},
+            )
+
+    def test_delegate_design_rounds_0_rejected(self, delegate_config_dir):
+        """design_rounds=0 raises ValueError — not a valid round count."""
+        tmp_path, base_path = delegate_config_dir
+        with pytest.raises(ValueError, match="design_rounds must be 1 or 2"):
+            resolve_config(
+                base_path, "nonexistent.yaml", "delegate",
+                args={"design_rounds": 0},
+            )
+
+    def test_delegate_design_rounds_negative_rejected(self, delegate_config_dir):
+        """Negative design_rounds raises ValueError."""
+        tmp_path, base_path = delegate_config_dir
+        with pytest.raises(ValueError, match="design_rounds must be 1 or 2"):
+            resolve_config(
+                base_path, "nonexistent.yaml", "delegate",
+                args={"design_rounds": -1},
+            )
+
+    def test_delegate_design_rounds_invalid_mode_config_rejected(self, delegate_config_dir):
+        """An invalid mode-level design_rounds in YAML also raises ValueError.
+
+        Validation applies to the resolved value regardless of whether it
+        came from an inline arg or the merged config — otherwise users
+        could silently ship a bad default.
+        """
+        tmp_path, base_path = delegate_config_dir
+        with open(base_path) as f:
+            config = yaml.safe_load(f)
+        config["modes"]["delegate"]["design_rounds"] = 5
+        with open(base_path, "w") as f:
+            yaml.dump(config, f)
+        with pytest.raises(ValueError, match="design_rounds must be 1 or 2"):
+            resolve_config(base_path, "nonexistent.yaml", "delegate")
+
+    def test_delegate_council_models(self, delegate_config_dir):
+        """Delegate mode resolves council models from explicit list."""
+        tmp_path, base_path = delegate_config_dir
+        result = resolve_config(base_path, "nonexistent.yaml", "delegate")
+        council = result["council_models"]
+        aliases = [m["alias"] for m in council]
+        assert "claude-small" in aliases
+        assert "gpt-small" in aliases
+        assert "gemini-small" in aliases
+
+    def test_delegate_default_council_all_models(self, delegate_config_dir):
+        """Without explicit council, delegate mode defaults to all models."""
+        tmp_path, base_path = delegate_config_dir
+        with open(base_path) as f:
+            config = yaml.safe_load(f)
+        del config["modes"]["delegate"]["council"]
+        with open(base_path, "w") as f:
+            yaml.dump(config, f)
+
+        result = resolve_config(base_path, "nonexistent.yaml", "delegate")
+        council = result["council_models"]
+        aliases = [m["alias"] for m in council]
+        assert len(aliases) == 4  # all four models
+        assert "claude-small" in aliases
+        assert "claude-large" in aliases
+        assert "gpt-small" in aliases
+        assert "gemini-small" in aliases
+
+    def test_delegate_council_models_have_id(self, delegate_config_dir):
+        """Each delegate council model entry has both alias and id."""
+        tmp_path, base_path = delegate_config_dir
+        result = resolve_config(base_path, "nonexistent.yaml", "delegate")
+        for m in result["council_models"]:
+            assert "alias" in m
+            assert "id" in m
+            assert m["id"]  # not empty
+
+    def test_delegate_no_workshop_max_iterations(self, delegate_config_dir):
+        """Delegate mode does NOT set workshop_max_iterations."""
+        tmp_path, base_path = delegate_config_dir
+        result = resolve_config(base_path, "nonexistent.yaml", "delegate")
+        assert "workshop_max_iterations" not in result
+
+    # --- delegate max_design_iterations (design/exploration budget) ---
+    #
+    # Delegate mode has two independent iteration budgets:
+    #   - delegate_max_iterations        — code-writing stages (Stage 4, 6)
+    #   - delegate_max_design_iterations — design/exploration stages (1, 3a)
+    # The design budget falls back to agent.max_iterations when not set
+    # at the mode level. Inline arg `max_design_iterations` overrides both.
+
+    def test_delegate_max_design_iterations_falls_back_to_agent(self, delegate_config_dir):
+        """Without a mode-level default, design budget falls back to agent.max_iterations."""
+        tmp_path, base_path = delegate_config_dir
+        # Fixture has agent.max_iterations = 50 and no
+        # modes.delegate.max_design_iterations — so the design budget
+        # should inherit 50 from the agent section.
+        result = resolve_config(base_path, "nonexistent.yaml", "delegate")
+        assert result["delegate_max_design_iterations"] == 50
+
+    def test_delegate_max_design_iterations_from_mode_config(self, delegate_config_dir):
+        """Mode-level max_design_iterations wins over agent.max_iterations."""
+        tmp_path, base_path = delegate_config_dir
+        with open(base_path) as f:
+            config = yaml.safe_load(f)
+        config["modes"]["delegate"]["max_design_iterations"] = 12
+        with open(base_path, "w") as f:
+            yaml.dump(config, f)
+        result = resolve_config(base_path, "nonexistent.yaml", "delegate")
+        assert result["delegate_max_design_iterations"] == 12
+
+    def test_delegate_max_design_iterations_inline_arg_override(self, delegate_config_dir):
+        """Inline arg max_design_iterations overrides both mode and agent config."""
+        tmp_path, base_path = delegate_config_dir
+        with open(base_path) as f:
+            config = yaml.safe_load(f)
+        config["modes"]["delegate"]["max_design_iterations"] = 12
+        with open(base_path, "w") as f:
+            yaml.dump(config, f)
+        result = resolve_config(
+            base_path, "nonexistent.yaml", "delegate",
+            args={"max_design_iterations": 30},
+        )
+        assert result["delegate_max_design_iterations"] == 30
+
+    def test_delegate_max_iterations_and_design_iterations_are_independent(self, delegate_config_dir):
+        """Bumping max_iterations via inline arg does NOT change max_design_iterations."""
+        tmp_path, base_path = delegate_config_dir
+        with open(base_path) as f:
+            config = yaml.safe_load(f)
+        config["modes"]["delegate"]["max_design_iterations"] = 12
+        with open(base_path, "w") as f:
+            yaml.dump(config, f)
+        # User says "give it more iterations" — the common expectation is
+        # that this bumps the coding loops, not the design loops.
+        result = resolve_config(
+            base_path, "nonexistent.yaml", "delegate",
+            args={"max_iterations": 100},
+        )
+        assert result["delegate_max_iterations"] == 100
+        assert result["delegate_max_design_iterations"] == 12
+
+    def test_delegate_max_design_iterations_not_emitted_for_non_delegate(self, delegate_config_dir):
+        """delegate_max_design_iterations is only emitted in delegate mode."""
+        tmp_path, base_path = delegate_config_dir
+        result = resolve_config(base_path, "nonexistent.yaml", "resolve")
+        assert "delegate_max_design_iterations" not in result
+
+
+def test_parse_args_max_design_iterations():
+    """max_design_iterations should be parsed as int and normalize dashes/spaces."""
+    assert parse_args(["max_design_iterations = 20"]) == {"max_design_iterations": 20}
+    assert parse_args(["max design iterations = 15"]) == {"max_design_iterations": 15}
+    assert parse_args(["max-design-iterations=8"]) == {"max_design_iterations": 8}

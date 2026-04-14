@@ -85,6 +85,120 @@ def test_agent_has_max_iterations(bot_config):
     assert isinstance(bot_config["agent"]["max_iterations"], int)
 
 
+# --- Checkout token checks ---
+
+
+@pytest.fixture
+def workflow_jobs():
+    return load_yaml(REPO_ROOT / ".github/workflows/remote-dev-bot.yml")["jobs"]
+
+
+APP_TOKEN_EXPR = "steps.app-token.outputs.token"
+
+
+def test_all_checkout_target_steps_use_app_token(workflow_jobs):
+    """Every job's 'Checkout target repository' step must pass the app token.
+
+    Without this, actions/checkout configures the git credential with the
+    default github.token, which lacks workflows:write permission. Pushes
+    that touch .github/workflows/ will be rejected by GitHub.
+
+    Regression test for issue #463.
+    """
+    for job_name, job in workflow_jobs.items():
+        for step in job.get("steps", []):
+            if step.get("name") == "Checkout target repository":
+                token = step.get("with", {}).get("token", "")
+                assert APP_TOKEN_EXPR in token, (
+                    f"Job '{job_name}': Checkout target repository must use "
+                    f"the app token (got: {token!r}). Without this, git push "
+                    f"cannot update workflow files."
+                )
+
+
+def test_branch_aware_jobs_use_target_branch_ref(workflow_jobs):
+    """design, workshop, and delegate jobs must check out the correct branch.
+
+    Unlike resolve/build/reconcile (which override TARGET_BRANCH and do their own
+    git checkout in setup_branch()), and unlike review (which uses gh pr checkout),
+    these analysis-mode jobs rely entirely on actions/checkout to land on the
+    right branch. Without `ref:`, checkout falls back to the repo default branch
+    (typically main), so an inline arg like `branch=dev` is silently ignored and
+    the agent reads the wrong code.
+
+    design and workshop use steps.resolve_ref.outputs.ref, which resolves to the
+    PR head for PR triggers (so the agent reads the proposed changes, not the base)
+    or to needs.parse.outputs.target_branch for issue triggers.
+
+    delegate uses needs.parse.outputs.target_branch directly (no PR head override).
+
+    Regression test for issues #491 and #505.
+    """
+    # Jobs that resolve the checkout ref via the "Resolve checkout ref" step
+    # (which uses PR head for PR triggers, target_branch for issue triggers)
+    PR_HEAD_AWARE_JOBS = {"design", "workshop"}
+    # Jobs that use the configured target_branch directly (no PR head override)
+    TARGET_BRANCH_JOBS = {"delegate"}
+
+    for job_name in PR_HEAD_AWARE_JOBS:
+        job = workflow_jobs.get(job_name)
+        assert job, f"Expected job '{job_name}' in workflow"
+        # Check that the "Resolve checkout ref" step exists
+        resolve_step = next(
+            (s for s in job.get("steps", []) if s.get("name") == "Resolve checkout ref"),
+            None,
+        )
+        assert resolve_step is not None, (
+            f"Job '{job_name}' must have a 'Resolve checkout ref' step that picks "
+            f"the PR head branch for PR triggers and target_branch for issue triggers."
+        )
+        assert resolve_step.get("id") == "resolve_ref", (
+            f"Job '{job_name}': 'Resolve checkout ref' step must have id='resolve_ref'"
+        )
+        # Check that the checkout step uses the resolved ref
+        found = False
+        for step in job.get("steps", []):
+            if step.get("name") == "Checkout target repository":
+                found = True
+                ref = step.get("with", {}).get("ref", "")
+                assert "steps.resolve_ref.outputs.ref" in ref, (
+                    f"Job '{job_name}': Checkout target repository must set "
+                    f"ref to '{{{{ steps.resolve_ref.outputs.ref }}}}' (got: {ref!r}). "
+                    f"Without this, PR triggers check out the configured base branch "
+                    f"instead of the PR head (the proposed changes)."
+                )
+        assert found, f"Job '{job_name}' has no 'Checkout target repository' step"
+
+    for job_name in TARGET_BRANCH_JOBS:
+        job = workflow_jobs.get(job_name)
+        assert job, f"Expected job '{job_name}' in workflow"
+        found = False
+        for step in job.get("steps", []):
+            if step.get("name") == "Checkout target repository":
+                found = True
+                ref = step.get("with", {}).get("ref", "")
+                assert "needs.parse.outputs.target_branch" in ref, (
+                    f"Job '{job_name}': Checkout target repository must set "
+                    f"ref to '{{{{ needs.parse.outputs.target_branch }}}}' (got: {ref!r}). "
+                    f"Without this, the agent reads from the default branch "
+                    f"instead of the configured/inline branch."
+                )
+        assert found, f"Job '{job_name}' has no 'Checkout target repository' step"
+
+
+def test_dogfood_has_workflows_write_permission():
+    """dogfood.yml must include workflows:write so the fallback github.token
+    can push workflow file changes when no app token is configured.
+
+    Regression test for issue #463.
+    """
+    dogfood = load_yaml(REPO_ROOT / ".github/workflows/dogfood.yml")
+    permissions = dogfood.get("permissions", {})
+    assert permissions.get("workflows") == "write", (
+        "dogfood.yml must have 'workflows: write' in permissions"
+    )
+
+
 # --- Security checks ---
 
 
@@ -208,6 +322,38 @@ def test_agent_yml_has_author_association_gate():
         # Ensure it's a restrictive check, not just a comment
         assert 'fromJson(' in content
         assert 'github.event.comment.author_association' in content
+
+
+def test_agent_yml_has_dogfood_gate():
+    """agent.yml must hard-block /agent-* inside gnovak/remote-dev-bot.
+
+    Regression test for issue #499. Inside the rdb repo itself, `/agent-*`
+    runs against released `@main` code — almost always a mistake during
+    active development (you meant `/dogfood-*` which runs `@dev`). The gate
+    prevents wasting tokens investigating dev-only bugs on stale code.
+
+    For all other repos the gate short-circuits to proceed=true and is a no-op.
+    """
+    agent_yml_path = REPO_ROOT / ".github/workflows/agent.yml"
+    agent_yml = load_yaml(agent_yml_path)
+    jobs = agent_yml["jobs"]
+
+    assert "gate" in jobs, "agent.yml must have a 'gate' job (issue #499)"
+
+    content = agent_yml_path.read_text()
+    # Gate must key off the rdb repo specifically
+    assert "gnovak/remote-dev-bot" in content
+    assert "proceed=false" in content
+    assert "proceed=true" in content
+
+    # resolve job must depend on the gate and block on its output
+    needs = jobs["resolve"].get("needs")
+    assert needs == "gate" or (isinstance(needs, list) and "gate" in needs), (
+        "resolve job must have `needs: [gate]`"
+    )
+    assert "needs.gate.outputs.proceed" in str(jobs["resolve"].get("if", "")), (
+        "resolve job's `if` must check needs.gate.outputs.proceed"
+    )
 
 
 # --- Loop prevention checks ---

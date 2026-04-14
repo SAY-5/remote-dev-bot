@@ -3,10 +3,11 @@ name: Remote Dev Bot
 # Reusable workflow — called by thin shims in target repos.
 # See .github/workflows/agent.yml for the shim template.
 #
-# Supports three modes via /agent-<mode>[-<model>] or /agent <mode> [<model>]:
-#   /agent-resolve[-<model>] or /agent resolve [<model>]  — run LiteLLM agent loop to resolve the issue, open a PR
-#   /agent-design[-<model>] or /agent design [<model>]    — post a design analysis comment (no code changes)
-#   /agent-review[-<model>] or /agent review [<model>]    — post a code review comment on a PR (no code changes)
+# Supports modes via /agent-<mode>[-<model>] or /agent <mode> [<model>]:
+#   /agent-resolve[-<model>] or /agent resolve [<model>]     — run LiteLLM agent loop to resolve the issue, open a PR
+#   /agent-design[-<model>] or /agent design [<model>]       — post a design analysis comment (no code changes)
+#   /agent-review[-<model>] or /agent review [<model>]       — post a code review comment on a PR (no code changes)
+#   /agent-reconcile[-<model>] or /agent reconcile [<model>] — rebase PR onto base branch, resolve conflicts, force-push
 # Both dash and space separators are supported for mobile-friendly typing.
 #
 # Arguments can be passed on subsequent lines:
@@ -68,9 +69,14 @@ jobs:
       design_context_keep_tool_results: ${{ steps.parse.outputs.design_context_keep_tool_results }}
       review_context_keep_tool_results: ${{ steps.parse.outputs.review_context_keep_tool_results }}
       workshop_max_iterations: ${{ steps.parse.outputs.workshop_max_iterations }}
+      delegate_max_iterations: ${{ steps.parse.outputs.delegate_max_iterations }}
+      delegate_max_design_iterations: ${{ steps.parse.outputs.delegate_max_design_iterations }}
+      design_rounds: ${{ steps.parse.outputs.design_rounds }}
       council_models: ${{ steps.parse.outputs.council_models }}
       extra_instructions: ${{ steps.parse.outputs.extra_instructions }}
       model_extra_instructions: ${{ steps.parse.outputs.model_extra_instructions }}
+      debug_logging: ${{ steps.parse.outputs.debug_logging }}
+      distill_enabled: ${{ steps.parse.outputs.distill_enabled }}
 
     steps:
       - name: Generate app token
@@ -155,6 +161,8 @@ jobs:
 
       - name: Checkout target repository
         uses: actions/checkout@v5
+        with:
+          token: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
 
       - name: Checkout remote-dev-bot lib
         uses: actions/checkout@v5
@@ -238,6 +246,13 @@ jobs:
       - name: Install dependencies
         run: pip install PyYAML litellm
 
+      - name: Generate repo index
+        run: |
+          python3 .remote-dev-bot/lib/generate_index.py > /tmp/rdb-index.md
+          EXTRA_FILES_RAW='${{ needs.parse.outputs.extra_files }}'
+          RDB_EXTRA_FILES=$(python3 -c "import json,sys; raw=sys.argv[1]; files=json.loads(raw) if raw and raw not in ('null','') else []; files.append('/tmp/rdb-index.md'); print(json.dumps(files))" "$EXTRA_FILES_RAW")
+          echo "RDB_EXTRA_FILES=$RDB_EXTRA_FILES" >> "$GITHUB_ENV"
+
       - name: Resolve issue
         env:
           LLM_API_KEY: ${{ steps.apikey.outputs.key }}
@@ -261,9 +276,11 @@ jobs:
           WRAPUP_ITERATION: ${{ needs.parse.outputs.graceful_wrapup_iteration }}
           STATUS_LOG_INTERVAL: ${{ needs.parse.outputs.status_log_interval }}
           ALIAS: ${{ needs.parse.outputs.alias }}
-          EXTRA_FILES: ${{ needs.parse.outputs.extra_files }}
+          EXTRA_FILES: ${{ env.RDB_EXTRA_FILES }}
           EXTRA_INSTRUCTIONS: ${{ needs.parse.outputs.extra_instructions }}
           MODEL_EXTRA_INSTRUCTIONS: ${{ needs.parse.outputs.model_extra_instructions }}
+          DEBUG_LOGGING: ${{ needs.parse.outputs.debug_logging }}
+          DISTILL_ENABLED: ${{ needs.parse.outputs.distill_enabled }}
         run: |
           ISSUE_NUMBER="${{ github.event.issue.number || github.event.pull_request.number }}"
           ISSUE_TYPE="${{ (github.event.issue.pull_request || github.event.pull_request) && 'pr' || 'issue' }}"
@@ -280,11 +297,13 @@ jobs:
           TIMEOUT_SECONDS=$((TIMEOUT_MINUTES * 60))
           echo "Resolver timeout: ${TIMEOUT_MINUTES} minutes"
           echo $(date +%s) > /tmp/start_time
-
           # Run agent loop under timeout. On expiry: SIGTERM first, then SIGKILL after 60s.
           # Subsequent cleanup steps run regardless via if:always().
+          # /tmp/agent_start_sha is written by resolve.py/setup_branch() after
+          # branching from TARGET_BRANCH — gives correct diff base even when
+          # the workflow checkout lands on a different branch (e.g. main).
           timeout --kill-after=60 "$TIMEOUT_SECONDS" \
-            python3 .remote-dev-bot/lib/resolve.py
+            python3 -u .remote-dev-bot/lib/resolve.py
           RESOLVE_EXIT_CODE=$?
 
           if [[ $RESOLVE_EXIT_CODE -eq 124 ]]; then
@@ -292,6 +311,25 @@ jobs:
           fi
 
           exit $RESOLVE_EXIT_CODE
+
+      - name: Safety-net push
+        if: always()
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+        run: |
+          # If the agent made commits but forgot to push, or exhausted iterations without
+          # calling finish(), save the work now. Skipped for no_op runs (nothing to push).
+          NO_OP=$(python3 -c "import json,os; d=json.load(open('/tmp/resolve_status.json')) if os.path.exists('/tmp/resolve_status.json') else {}; print('true' if d.get('no_op') else 'false')" 2>/dev/null || echo "false")
+          if [[ "$NO_OP" == "true" ]]; then
+            echo "no_op run — skipping safety-net push"
+            exit 0
+          fi
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "WIP: auto-saved by workflow (agent did not commit before exiting)"
+            echo "Committed uncommitted changes"
+          fi
+          git push origin HEAD 2>/dev/null || echo "Push failed or nothing to push"
 
       - name: Post result comment
         if: always()
@@ -301,12 +339,43 @@ jobs:
           ISSUE_NUMBER=${{ github.event.issue.number || github.event.pull_request.number }}
           ON_FAILURE="${{ needs.parse.outputs.on_failure }}"
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          ALIAS="${{ needs.parse.outputs.alias }}"
+          MODEL="${{ needs.parse.outputs.model }}"
+
+          # Compute cost for inclusion in the result comment
+          ELAPSED=$(( $(date +%s) - $(cat /tmp/start_time 2>/dev/null || date +%s) ))
+          ELAPSED_FMT=$(python3 -c "s=${ELAPSED}; print(f'{s//60}m {s%60}s' if s >= 60 else f'{s}s')")
+          if [ -f /tmp/llm_usage.json ]; then
+            read INPUT_TOKENS OUTPUT_TOKENS COST ITERATIONS < <(python3 -c "
+          import json
+          d = json.load(open('/tmp/llm_usage.json'))
+          print(d.get('input_tokens', 0), d.get('output_tokens', 0), d.get('cost') or 0, d.get('iterations', 0))
+          ")
+          else
+            INPUT_TOKENS=0; OUTPUT_TOKENS=0; COST=0; ITERATIONS=0
+          fi
+          MAX_ITER="${MAX_ITERATIONS:-}"
+          ITERATIONS_FMT=$(python3 -c "
+          max_i = '${MAX_ITER}'
+          iters = '${ITERATIONS}'
+          print(f'{iters} / {max_i}' if max_i.isdigit() and int(max_i) > 0 else iters)
+          ")
+          ROUNDED=$(python3 -c "import math; print(f'{math.ceil(float(\"${COST:-0}\") * 100) / 100:.2f}')")
+          IFS=$'\t' read INPUT_TOKENS_FMT OUTPUT_TOKENS_FMT < <(python3 -c "
+          def fmt(n):
+              if n >= 1_000_000:
+                  v = n / 1_000_000
+                  return f'{round(v)}M' if v >= 10 else f'{round(v, 1)}M'
+              elif n >= 1_000:
+                  v = n / 1_000
+                  return f'{round(v)}K' if v >= 10 else f'{round(v, 1)}K'
+              return str(n)
+          print(fmt(${INPUT_TOKENS}), fmt(${OUTPUT_TOKENS}), sep='\t')
+          ")
 
           # Read resolve status written by resolve.py
           if [[ ! -f /tmp/resolve_status.json ]]; then
             # resolve.py crashed before writing status (OOM, import error, etc.)
-            ALIAS="${{ needs.parse.outputs.alias }}"
-            MODEL="${{ needs.parse.outputs.model }}"
             {
               echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
               echo ""
@@ -315,44 +384,118 @@ jobs:
               echo "The agent process exited unexpectedly — see run logs for details."
               echo ""
               echo "See the [workflow run logs]($RUN_URL) for full details."
+              echo ""
+              echo "### 💰 Cost"
+              echo ""
+              echo "| Metric | Value |"
+              echo "|--------|-------|"
+              echo "| Time | ${ELAPSED_FMT} |"
+              echo "| Iterations | ${ITERATIONS_FMT} |"
+              echo "| Input | ${INPUT_TOKENS_FMT} tokens |"
+              echo "| Output | ${OUTPUT_TOKENS_FMT} tokens |"
+              printf "| **Cost** | **\$%s** |\n" "$ROUNDED"
             } > /tmp/failure_comment.md
 
             gh issue comment "$ISSUE_NUMBER" \
               --repo "${{ github.repository }}" \
               --body-file /tmp/failure_comment.md
+            echo "cost embedded" > /tmp/cost_embedded
             exit 0
           fi
 
           SUCCESS=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')); print('true' if d.get('success') else 'false')")
+          NO_OP=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')); print('true' if d.get('no_op') else 'false')")
           EXPLANATION=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')); print(d.get('explanation',''))")
 
-          if [[ "$SUCCESS" == "false" ]]; then
-            ALIAS="${{ needs.parse.outputs.alias }}"
-            MODEL="${{ needs.parse.outputs.model }}"
-            DRAFT_PR_URL=$(grep -oE 'https://github\.com/[^/]+/[^/]+/pull/[0-9]+' /tmp/spr_output.log 2>/dev/null | head -1)
+          if [[ "$NO_OP" == "true" ]]; then
             {
               echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
               echo ""
-              echo "### ⚠️ Agent could not fully resolve this issue"
+              echo "### ℹ️ No change needed"
+              echo ""
+              echo "The agent investigated this issue and determined that no code change is required."
               echo ""
               if [[ -n "$EXPLANATION" ]]; then
-                echo "**Agent's evaluation:**"
+                echo "**Agent's findings:**"
                 echo ""
                 echo "$EXPLANATION"
                 echo ""
               fi
-              if [[ -n "$DRAFT_PR_URL" ]]; then
+              echo "### 💰 Cost"
+              echo ""
+              echo "| Metric | Value |"
+              echo "|--------|-------|"
+              echo "| Time | ${ELAPSED_FMT} |"
+              echo "| Iterations | ${ITERATIONS_FMT} |"
+              echo "| Input | ${INPUT_TOKENS_FMT} tokens |"
+              echo "| Output | ${OUTPUT_TOKENS_FMT} tokens |"
+              printf "| **Cost** | **\$%s** |\n" "$ROUNDED"
+            } > /tmp/noop_comment.md
+
+            gh issue comment "$ISSUE_NUMBER" \
+              --repo "${{ github.repository }}" \
+              --body-file /tmp/noop_comment.md
+            echo "cost embedded" > /tmp/cost_embedded
+            exit 0
+          fi
+
+          if [[ "$SUCCESS" == "false" ]]; then
+            DRAFT_PR_URL=$(grep -oE 'https://github\.com/[^/]+/[^/]+/pull/[0-9]+' /tmp/spr_output.log 2>/dev/null | head -1)
+            if [[ -n "$DRAFT_PR_URL" ]]; then
+              # A draft PR was created — cost (with LOC/$ and Info/$) will be embedded
+              # in the PR body by the "Append cost to PR" step below. Post a lightweight
+              # failure notice on the issue without duplicating the cost table.
+              {
+                echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
+                echo ""
+                echo "### ⚠️ Agent could not fully resolve this issue"
+                echo ""
+                if [[ -n "$EXPLANATION" ]]; then
+                  echo "**Agent's evaluation:**"
+                  echo ""
+                  echo "$EXPLANATION"
+                  echo ""
+                fi
                 echo "A draft PR with partial work was created: $DRAFT_PR_URL"
                 echo ""
-              fi
-              echo "See the [workflow run logs]($RUN_URL) for full details."
-            } > /tmp/failure_comment.md
+                echo "The full cost breakdown (including code metrics) is in the PR body."
+                echo ""
+                echo "See the [workflow run logs]($RUN_URL) for full details."
+              } > /tmp/failure_comment.md
+              # Do NOT set cost_embedded here — let "Append cost to PR" add the full
+              # cost table (with LOC/$ and Info/$) to the draft PR body instead.
+            else
+              {
+                echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
+                echo ""
+                echo "### ⚠️ Agent could not fully resolve this issue"
+                echo ""
+                if [[ -n "$EXPLANATION" ]]; then
+                  echo "**Agent's evaluation:**"
+                  echo ""
+                  echo "$EXPLANATION"
+                  echo ""
+                fi
+                echo "See the [workflow run logs]($RUN_URL) for full details."
+                echo ""
+                echo "### 💰 Cost"
+                echo ""
+                echo "| Metric | Value |"
+                echo "|--------|-------|"
+                echo "| Time | ${ELAPSED_FMT} |"
+                echo "| Iterations | ${ITERATIONS_FMT} |"
+                echo "| Input | ${INPUT_TOKENS_FMT} tokens |"
+                echo "| Output | ${OUTPUT_TOKENS_FMT} tokens |"
+                printf "| **Cost** | **\$%s** |\n" "$ROUNDED"
+              } > /tmp/failure_comment.md
+              echo "cost embedded" > /tmp/cost_embedded
+            fi
 
             gh issue comment "$ISSUE_NUMBER" \
               --repo "${{ github.repository }}" \
               --body-file /tmp/failure_comment.md
           fi
-          # Success case: PR was already created by resolve.py — no comment needed here
+          # Success case: success comment (with model + cost) already posted by resolve.py
 
       - name: Write step summary
         if: always()
@@ -368,7 +511,7 @@ jobs:
             iters="unknown"
           fi
           if [ -f /tmp/resolve_status.json ]; then
-            success=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')); print('✅' if d.get('success') else '❌')")
+            success=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')); print('✅ (no change needed)' if d.get('no_op') else ('✅' if d.get('success') else '❌'))")
             explanation=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')); print(d.get('explanation','')[:200])")
           else
             success="❓"
@@ -403,12 +546,17 @@ jobs:
             --add-assignee "${{ github.event.comment.user.login }}"
 
       - name: Append cost to PR
-        if: always()
+        if: >-
+          always() &&
+          !(github.event.issue.pull_request || github.event.pull_request)
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
         run: |
-          # If the agent created a PR, append the cost table to its body.
+          # For issue triggers: append the cost table to the newly created PR body.
           # Write /tmp/cost_embedded as sentinel so the fallback step skips.
+          # Skipped for PR-triggered resolves — cost is posted as a comment instead.
+          # (gh pr edit --body-file races with the just-pushed commits and clutters
+          # the PR body with repeated cost tables on each adjustment run.)
           PR_URL=$(grep -oE 'https://github\.com/[^/]+/[^/]+/pull/[0-9]+' /tmp/spr_output.log 2>/dev/null | head -1)
           if [ -z "$PR_URL" ]; then
             echo "No PR URL found — fallback step will handle cost reporting"
@@ -454,9 +602,13 @@ jobs:
           elapsed = int(time.time()) - _st
           output_text = open("/tmp/spr_output.log").read() if os.path.exists("/tmp/spr_output.log") else ""
           import subprocess as _sp, re as _re
-          _dp = _sp.run('git diff $(git merge-base HEAD origin/main) HEAD 2>/dev/null || echo ""', shell=True, capture_output=True, text=True)
+          # SHA written by resolve.py/setup_branch() after branching — reflects
+          # the true diff base regardless of what the workflow checked out.
+          _base = open('/tmp/agent_start_sha').read().strip() if os.path.exists('/tmp/agent_start_sha') else None
+          _base_ref = _base or '$(git merge-base HEAD origin/main)'
+          _dp = _sp.run(f'git diff {_base_ref} HEAD 2>/dev/null || echo ""', shell=True, capture_output=True, text=True)
           diff_text = _dp.stdout or ''
-          _ss = _sp.run('git diff --shortstat $(git merge-base HEAD origin/main) HEAD 2>/dev/null || echo ""', shell=True, capture_output=True, text=True)
+          _ss = _sp.run(f'git diff --shortstat {_base_ref} HEAD 2>/dev/null || echo ""', shell=True, capture_output=True, text=True)
           shortstat = _ss.stdout.strip()
           loc_changed = 0
           _m = _re.search(r"(\d+) insertion", shortstat)
@@ -481,6 +633,146 @@ jobs:
           ]
           _tbl = ['---', '', '### 💰 Cost', '', '| Metric | Value |', '|--------|-------|']
           _tbl += [f'| {k} | {v} |' for k, v in rows]
+          # --- Cumulative cost tracking ---
+          # Fetch prior cost tables from linked issue comments and sum up costs.
+          import subprocess as _sp2, re as _re2, json as _json2, os as _os2
+
+          def _extract_costs_from_text(text):
+              """Extract (cost, loc_ins, loc_del, input_tokens, output_tokens) from cost table text."""
+              total_cost = 0.0
+              total_ins = 0; total_del = 0
+              total_in_tok = 0; total_out_tok = 0
+              # Find all cost entries: **$X.XX**
+              # IMPORTANT: This regex matches the bold-dollar pattern used ONLY in the per-step
+              # "### 💰 Cost" table (e.g. "| **Cost** | **$0.52** |"). The "### 📊 Feature total"
+              # cumulative table intentionally uses bare "$X.XX" (no ** bold markers) and the row
+              # label "Cumulative cost" (not "Cost") so that future runs do NOT double-count it here.
+              # Do NOT reformat the cumulative table to use **bold** values or rename the row to "Cost".
+              for m in _re2.finditer(r'\*\*\$([0-9]+\.[0-9]+)\*\*', text):
+                  total_cost += float(m.group(1))
+              # Find LOC from Diff rows: "N insertions(+), M deletions(-)"
+              for m in _re2.finditer(r'\| Diff \|[^|]*\|', text):
+                  diff_cell = m.group(0)
+                  ins = _re2.search(r'(\d+) insertion', diff_cell)
+                  if ins: total_ins += int(ins.group(1))
+                  dl = _re2.search(r'(\d+) deletion', diff_cell)
+                  if dl: total_del += int(dl.group(1))
+              # Find token counts from Input/Output rows
+              for m in _re2.finditer(r'\| Input \| ([0-9.]+)([KM]?) tokens \|', text):
+                  v = float(m.group(1))
+                  sfx = m.group(2)
+                  if sfx == 'K': v *= 1000
+                  elif sfx == 'M': v *= 1_000_000
+                  total_in_tok += int(v)
+              for m in _re2.finditer(r'\| Output \| ([0-9.]+)([KM]?) tokens \|', text):
+                  v = float(m.group(1))
+                  sfx = m.group(2)
+                  if sfx == 'K': v *= 1000
+                  elif sfx == 'M': v *= 1_000_000
+                  total_out_tok += int(v)
+              return total_cost, total_ins, total_del, total_in_tok, total_out_tok
+
+          # Try to get the linked issue number from the PR body (Fixes/Closes/Resolves #N)
+          _repo = _os2.environ.get('GITHUB_REPOSITORY', '')
+          _pr_url_file = '/tmp/spr_output.log'
+          _pr_body = ''
+          _linked_issue_num = None
+
+          try:
+              _pr_url_raw = ''
+              if _os2.path.exists(_pr_url_file):
+                  _pr_url_raw = open(_pr_url_file).read()
+              _pr_url_m = _re2.search(r'https://github\.com/[^/]+/[^/]+/pull/([0-9]+)', _pr_url_raw)
+              if _pr_url_m:
+                  _pr_num = _pr_url_m.group(1)
+                  _pr_body_r = _sp2.run(
+                      ['gh', 'pr', 'view', _pr_num, '--repo', _repo, '--json', 'body', '--jq', '.body'],
+                      capture_output=True, text=True
+                  )
+                  if _pr_body_r.returncode == 0:
+                      _pr_body = _pr_body_r.stdout.strip()
+              # Extract linked issue from PR body
+              _fix_m = _re2.search(r'(?:Fixes|Closes|Resolves)\s+#([0-9]+)', _pr_body, _re2.IGNORECASE)
+              if _fix_m:
+                  _linked_issue_num = _fix_m.group(1)
+          except Exception as _e2:
+              pass
+
+          # Fetch prior cost tables from linked issue comments and PR body
+          _prior_costs = []
+          _prior_total_cost = 0.0
+          _prior_total_ins = 0; _prior_total_del = 0
+          _prior_total_in_tok = 0; _prior_total_out_tok = 0
+          _all_prior_text = _pr_body  # start with current PR body (prior runs appended there)
+
+          if _linked_issue_num and _repo:
+              try:
+                  _comments_r = _sp2.run(
+                      ['gh', 'api', f'repos/{_repo}/issues/{_linked_issue_num}/comments', '--jq', '.[].body'],
+                      capture_output=True, text=True
+                  )
+                  if _comments_r.returncode == 0:
+                      _all_prior_text += '\n' + _comments_r.stdout
+                      # Also include the issue body itself
+                      _issue_r = _sp2.run(
+                          ['gh', 'api', f'repos/{_repo}/issues/{_linked_issue_num}', '--jq', '.body'],
+                          capture_output=True, text=True
+                      )
+                      if _issue_r.returncode == 0:
+                          _all_prior_text += '\n' + _issue_r.stdout
+              except Exception:
+                  pass
+
+          # Count cost tables across all prior text (skip Feature total sections)
+          _num_prior = len(_re2.findall(r'### 💰 Cost', _all_prior_text))
+          if _num_prior > 0:
+              _pc, _pi, _pd, _pit, _pot = _extract_costs_from_text(_all_prior_text)
+              _prior_total_cost = _pc
+              _prior_total_ins = _pi
+              _prior_total_del = _pd
+              _prior_total_in_tok = _pit
+              _prior_total_out_tok = _pot
+              _prior_costs = list(range(_num_prior))  # just count
+
+          # Compute cumulative totals (prior + current step)
+          _cum_steps = len(_prior_costs) + 1
+          _cum_cost = _prior_total_cost + cost
+          _cum_ins = _prior_total_ins + loc_changed  # loc_changed is insertions+deletions this step
+          _cum_in_tok = _prior_total_in_tok + input_tokens
+          _cum_out_tok = _prior_total_out_tok + output_tokens
+
+          # Only append cumulative section if there are prior steps
+          if len(_prior_costs) > 0 and _cum_cost > 0:
+              def _fmt_loc_c(n):
+                  if n >= 1_000_000: return f"{n/1_000_000:.1f}M"
+                  if n >= 1_000: return f"{n/1_000:.1f}k"
+                  return str(n)
+              _cum_loc_per_dollar = int(_cum_ins / _cum_cost) if _cum_cost > 0 and _cum_ins > 0 else 0
+              # FORMATTING NOTE: The cumulative table uses bare "$X.XX" (no ** bold markers)
+              # and the row label "Cumulative cost" (not "Cost"). This is intentional:
+              #   - _extract_costs_from_text() only picks up **$X.XX** (bold) patterns, which
+              #     appear exclusively in the per-step "### 💰 Cost" table.
+              #   - If you change the cost value here to **bold** or rename the row to "Cost",
+              #     future runs will double-count this cumulative figure when summing prior steps.
+              _ctbl = [
+                  '',
+                  f'### 📊 Feature total ({_cum_steps} steps)',
+                  '',
+                  '| Metric | Value |',
+                  '|--------|-------|',
+                  f'| Cumulative cost | ${_cum_cost:.2f} |',
+              ]
+              if _cum_ins > 0:
+                  _ctbl.append(f'| LOC | ~{_fmt_loc_c(_cum_ins)} (estimate) |')
+              if _cum_loc_per_dollar > 0:
+                  _ctbl.append(f'| LOC/$ | ~{_fmt_loc_c(_cum_loc_per_dollar)} loc/$ |')
+              if _cum_cost > 0 and diff_text:
+                  _ctbl.append(f'| Info/$ | {_fmt_bpd(diff_text, _cum_cost)} |')
+              if _cum_in_tok > 0:
+                  _ctbl.append(f'| Input | {_fmt_tok(_cum_in_tok)} tokens |')
+              if _cum_out_tok > 0:
+                  _ctbl.append(f'| Output | {_fmt_tok(_cum_out_tok)} tokens |')
+              _tbl += _ctbl
           open('/tmp/cost_table.txt', 'w').write('\n'.join(_tbl))
           PYEOF
 
@@ -503,9 +795,12 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
         run: |
-          # Sentinel: if cost was embedded in PR body, skip
+          # Fallback: primary paths (resolve.py success comment, Post result comment
+          # failure without draft PR, Append cost to PR) already set cost_embedded.
+          # This only fires for true edge cases (e.g., resolve.py crashed before
+          # posting its success comment, or the Post result comment step itself failed).
           if [ -f /tmp/cost_embedded ]; then
-            echo "Cost already embedded in main comment — skipping fallback"
+            echo "Cost already reported — skipping fallback"
             exit 0
           fi
           ISSUE_NUMBER=${{ github.event.issue.number || github.event.pull_request.number }}
@@ -541,11 +836,9 @@ jobs:
           print(fmt(${INPUT_TOKENS}), fmt(${OUTPUT_TOKENS}), sep='\t')
           ")
           {
-            echo "⚠️ Agent did not complete — partial cost:"
-            echo ""
             echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
             echo ""
-            echo "---"
+            echo "⚠️ Agent did not complete — partial cost:"
             echo ""
             echo "### 💰 Cost"
             echo ""
@@ -579,6 +872,8 @@ jobs:
 
       - name: Checkout target repository
         uses: actions/checkout@v5
+        with:
+          token: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
 
       - name: Checkout remote-dev-bot lib
         uses: actions/checkout@v5
@@ -662,6 +957,13 @@ jobs:
       - name: Install dependencies
         run: pip install PyYAML litellm
 
+      - name: Generate repo index
+        run: |
+          python3 .remote-dev-bot/lib/generate_index.py > /tmp/rdb-index.md
+          EXTRA_FILES_RAW='${{ needs.parse.outputs.extra_files }}'
+          RDB_EXTRA_FILES=$(python3 -c "import json,sys; raw=sys.argv[1]; files=json.loads(raw) if raw and raw not in ('null','') else []; files.append('/tmp/rdb-index.md'); print(json.dumps(files))" "$EXTRA_FILES_RAW")
+          echo "RDB_EXTRA_FILES=$RDB_EXTRA_FILES" >> "$GITHUB_ENV"
+
       - name: Resolve issue
         env:
           LLM_API_KEY: ${{ steps.apikey.outputs.key }}
@@ -685,9 +987,11 @@ jobs:
           WRAPUP_ITERATION: ${{ needs.parse.outputs.graceful_wrapup_iteration }}
           STATUS_LOG_INTERVAL: ${{ needs.parse.outputs.status_log_interval }}
           ALIAS: ${{ needs.parse.outputs.alias }}
-          EXTRA_FILES: ${{ needs.parse.outputs.extra_files }}
+          EXTRA_FILES: ${{ env.RDB_EXTRA_FILES }}
           EXTRA_INSTRUCTIONS: ${{ needs.parse.outputs.extra_instructions }}
           MODEL_EXTRA_INSTRUCTIONS: ${{ needs.parse.outputs.model_extra_instructions }}
+          DEBUG_LOGGING: ${{ needs.parse.outputs.debug_logging }}
+          DISTILL_ENABLED: ${{ needs.parse.outputs.distill_enabled }}
         run: |
           ISSUE_NUMBER="${{ github.event.issue.number || github.event.pull_request.number }}"
           ISSUE_TYPE="${{ (github.event.issue.pull_request || github.event.pull_request) && 'pr' || 'issue' }}"
@@ -704,11 +1008,13 @@ jobs:
           TIMEOUT_SECONDS=$((TIMEOUT_MINUTES * 60))
           echo "Resolver timeout: ${TIMEOUT_MINUTES} minutes"
           echo $(date +%s) > /tmp/start_time
-
           # Run agent loop under timeout. On expiry: SIGTERM first, then SIGKILL after 60s.
           # Subsequent cleanup steps run regardless via if:always().
+          # /tmp/agent_start_sha is written by resolve.py/setup_branch() after
+          # branching from TARGET_BRANCH — gives correct diff base even when
+          # the workflow checkout lands on a different branch (e.g. main).
           timeout --kill-after=60 "$TIMEOUT_SECONDS" \
-            python3 .remote-dev-bot/lib/resolve.py
+            python3 -u .remote-dev-bot/lib/resolve.py
           RESOLVE_EXIT_CODE=$?
 
           if [[ $RESOLVE_EXIT_CODE -eq 124 ]]; then
@@ -716,6 +1022,25 @@ jobs:
           fi
 
           exit $RESOLVE_EXIT_CODE
+
+      - name: Safety-net push
+        if: always()
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+        run: |
+          # If the agent made commits but forgot to push, or exhausted iterations without
+          # calling finish(), save the work now. Skipped for no_op runs (nothing to push).
+          NO_OP=$(python3 -c "import json,os; d=json.load(open('/tmp/resolve_status.json')) if os.path.exists('/tmp/resolve_status.json') else {}; print('true' if d.get('no_op') else 'false')" 2>/dev/null || echo "false")
+          if [[ "$NO_OP" == "true" ]]; then
+            echo "no_op run — skipping safety-net push"
+            exit 0
+          fi
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "WIP: auto-saved by workflow (agent did not commit before exiting)"
+            echo "Committed uncommitted changes"
+          fi
+          git push origin HEAD 2>/dev/null || echo "Push failed or nothing to push"
 
       - name: Post result comment
         if: always()
@@ -725,12 +1050,43 @@ jobs:
           ISSUE_NUMBER=${{ github.event.issue.number || github.event.pull_request.number }}
           ON_FAILURE="${{ needs.parse.outputs.on_failure }}"
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          ALIAS="${{ needs.parse.outputs.alias }}"
+          MODEL="${{ needs.parse.outputs.model }}"
+
+          # Compute cost for inclusion in the result comment
+          ELAPSED=$(( $(date +%s) - $(cat /tmp/start_time 2>/dev/null || date +%s) ))
+          ELAPSED_FMT=$(python3 -c "s=${ELAPSED}; print(f'{s//60}m {s%60}s' if s >= 60 else f'{s}s')")
+          if [ -f /tmp/llm_usage.json ]; then
+            read INPUT_TOKENS OUTPUT_TOKENS COST ITERATIONS < <(python3 -c "
+          import json
+          d = json.load(open('/tmp/llm_usage.json'))
+          print(d.get('input_tokens', 0), d.get('output_tokens', 0), d.get('cost') or 0, d.get('iterations', 0))
+          ")
+          else
+            INPUT_TOKENS=0; OUTPUT_TOKENS=0; COST=0; ITERATIONS=0
+          fi
+          MAX_ITER="${MAX_ITERATIONS:-}"
+          ITERATIONS_FMT=$(python3 -c "
+          max_i = '${MAX_ITER}'
+          iters = '${ITERATIONS}'
+          print(f'{iters} / {max_i}' if max_i.isdigit() and int(max_i) > 0 else iters)
+          ")
+          ROUNDED=$(python3 -c "import math; print(f'{math.ceil(float(\"${COST:-0}\") * 100) / 100:.2f}')")
+          IFS=$'\t' read INPUT_TOKENS_FMT OUTPUT_TOKENS_FMT < <(python3 -c "
+          def fmt(n):
+              if n >= 1_000_000:
+                  v = n / 1_000_000
+                  return f'{round(v)}M' if v >= 10 else f'{round(v, 1)}M'
+              elif n >= 1_000:
+                  v = n / 1_000
+                  return f'{round(v)}K' if v >= 10 else f'{round(v, 1)}K'
+              return str(n)
+          print(fmt(${INPUT_TOKENS}), fmt(${OUTPUT_TOKENS}), sep='\t')
+          ")
 
           # Read resolve status written by resolve.py
           if [[ ! -f /tmp/resolve_status.json ]]; then
             # resolve.py crashed before writing status (OOM, import error, etc.)
-            ALIAS="${{ needs.parse.outputs.alias }}"
-            MODEL="${{ needs.parse.outputs.model }}"
             {
               echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
               echo ""
@@ -739,44 +1095,118 @@ jobs:
               echo "The agent process exited unexpectedly — see run logs for details."
               echo ""
               echo "See the [workflow run logs]($RUN_URL) for full details."
+              echo ""
+              echo "### 💰 Cost"
+              echo ""
+              echo "| Metric | Value |"
+              echo "|--------|-------|"
+              echo "| Time | ${ELAPSED_FMT} |"
+              echo "| Iterations | ${ITERATIONS_FMT} |"
+              echo "| Input | ${INPUT_TOKENS_FMT} tokens |"
+              echo "| Output | ${OUTPUT_TOKENS_FMT} tokens |"
+              printf "| **Cost** | **\$%s** |\n" "$ROUNDED"
             } > /tmp/failure_comment.md
 
             gh issue comment "$ISSUE_NUMBER" \
               --repo "${{ github.repository }}" \
               --body-file /tmp/failure_comment.md
+            echo "cost embedded" > /tmp/cost_embedded
             exit 0
           fi
 
           SUCCESS=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')); print('true' if d.get('success') else 'false')")
+          NO_OP=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')); print('true' if d.get('no_op') else 'false')")
           EXPLANATION=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')); print(d.get('explanation',''))")
 
-          if [[ "$SUCCESS" == "false" ]]; then
-            ALIAS="${{ needs.parse.outputs.alias }}"
-            MODEL="${{ needs.parse.outputs.model }}"
-            DRAFT_PR_URL=$(grep -oE 'https://github\.com/[^/]+/[^/]+/pull/[0-9]+' /tmp/spr_output.log 2>/dev/null | head -1)
+          if [[ "$NO_OP" == "true" ]]; then
             {
               echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
               echo ""
-              echo "### ⚠️ Agent could not fully resolve this issue"
+              echo "### ℹ️ No change needed"
+              echo ""
+              echo "The agent investigated this issue and determined that no code change is required."
               echo ""
               if [[ -n "$EXPLANATION" ]]; then
-                echo "**Agent's evaluation:**"
+                echo "**Agent's findings:**"
                 echo ""
                 echo "$EXPLANATION"
                 echo ""
               fi
-              if [[ -n "$DRAFT_PR_URL" ]]; then
+              echo "### 💰 Cost"
+              echo ""
+              echo "| Metric | Value |"
+              echo "|--------|-------|"
+              echo "| Time | ${ELAPSED_FMT} |"
+              echo "| Iterations | ${ITERATIONS_FMT} |"
+              echo "| Input | ${INPUT_TOKENS_FMT} tokens |"
+              echo "| Output | ${OUTPUT_TOKENS_FMT} tokens |"
+              printf "| **Cost** | **\$%s** |\n" "$ROUNDED"
+            } > /tmp/noop_comment.md
+
+            gh issue comment "$ISSUE_NUMBER" \
+              --repo "${{ github.repository }}" \
+              --body-file /tmp/noop_comment.md
+            echo "cost embedded" > /tmp/cost_embedded
+            exit 0
+          fi
+
+          if [[ "$SUCCESS" == "false" ]]; then
+            DRAFT_PR_URL=$(grep -oE 'https://github\.com/[^/]+/[^/]+/pull/[0-9]+' /tmp/spr_output.log 2>/dev/null | head -1)
+            if [[ -n "$DRAFT_PR_URL" ]]; then
+              # A draft PR was created — cost (with LOC/$ and Info/$) will be embedded
+              # in the PR body by the "Append cost to PR" step below. Post a lightweight
+              # failure notice on the issue without duplicating the cost table.
+              {
+                echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
+                echo ""
+                echo "### ⚠️ Agent could not fully resolve this issue"
+                echo ""
+                if [[ -n "$EXPLANATION" ]]; then
+                  echo "**Agent's evaluation:**"
+                  echo ""
+                  echo "$EXPLANATION"
+                  echo ""
+                fi
                 echo "A draft PR with partial work was created: $DRAFT_PR_URL"
                 echo ""
-              fi
-              echo "See the [workflow run logs]($RUN_URL) for full details."
-            } > /tmp/failure_comment.md
+                echo "The full cost breakdown (including code metrics) is in the PR body."
+                echo ""
+                echo "See the [workflow run logs]($RUN_URL) for full details."
+              } > /tmp/failure_comment.md
+              # Do NOT set cost_embedded here — let "Append cost to PR" add the full
+              # cost table (with LOC/$ and Info/$) to the draft PR body instead.
+            else
+              {
+                echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
+                echo ""
+                echo "### ⚠️ Agent could not fully resolve this issue"
+                echo ""
+                if [[ -n "$EXPLANATION" ]]; then
+                  echo "**Agent's evaluation:**"
+                  echo ""
+                  echo "$EXPLANATION"
+                  echo ""
+                fi
+                echo "See the [workflow run logs]($RUN_URL) for full details."
+                echo ""
+                echo "### 💰 Cost"
+                echo ""
+                echo "| Metric | Value |"
+                echo "|--------|-------|"
+                echo "| Time | ${ELAPSED_FMT} |"
+                echo "| Iterations | ${ITERATIONS_FMT} |"
+                echo "| Input | ${INPUT_TOKENS_FMT} tokens |"
+                echo "| Output | ${OUTPUT_TOKENS_FMT} tokens |"
+                printf "| **Cost** | **\$%s** |\n" "$ROUNDED"
+              } > /tmp/failure_comment.md
+              echo "cost embedded" > /tmp/cost_embedded
+            fi
 
             gh issue comment "$ISSUE_NUMBER" \
               --repo "${{ github.repository }}" \
               --body-file /tmp/failure_comment.md
           fi
-          # Success case: PR was already created by resolve.py — no comment needed here
+          # Success case: success comment (with model + cost) already posted by resolve.py
 
       - name: Run council code review
         env:
@@ -793,6 +1223,12 @@ jobs:
           PR_URL=$(grep -oE 'https://github\.com/[^/]+/[^/]+/pull/[0-9]+' /tmp/spr_output.log 2>/dev/null | head -1)
 
           if [[ -z "$PR_URL" ]]; then
+            # Check if this was an intentional no-op — if so, skip silently
+            NO_OP=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')) if __import__('os').path.exists('/tmp/resolve_status.json') else {}; print('true' if d.get('no_op') else 'false')")
+            if [[ "$NO_OP" == "true" ]]; then
+              echo "Agent signaled no_op — no PR to review. Skipping council review."
+              exit 0
+            fi
             echo "No PR URL found — resolve may have failed. Posting notice and skipping council review."
             gh issue comment "$ISSUE_NUMBER" \
               --repo "$GITHUB_REPO" \
@@ -908,7 +1344,7 @@ jobs:
             iters="unknown"
           fi
           if [ -f /tmp/resolve_status.json ]; then
-            success=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')); print('✅' if d.get('success') else '❌')")
+            success=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')); print('✅ (no change needed)' if d.get('no_op') else ('✅' if d.get('success') else '❌'))")
             explanation=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')); print(d.get('explanation','')[:200])")
           else
             success="❓"
@@ -943,12 +1379,17 @@ jobs:
             --add-assignee "${{ github.event.comment.user.login }}"
 
       - name: Append cost to PR
-        if: always()
+        if: >-
+          always() &&
+          !(github.event.issue.pull_request || github.event.pull_request)
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
         run: |
-          # If the agent created a PR, append the cost table to its body.
+          # For issue triggers: append the cost table to the newly created PR body.
           # Write /tmp/cost_embedded as sentinel so the fallback step skips.
+          # Skipped for PR-triggered resolves — cost is posted as a comment instead.
+          # (gh pr edit --body-file races with the just-pushed commits and clutters
+          # the PR body with repeated cost tables on each adjustment run.)
           PR_URL=$(grep -oE 'https://github\.com/[^/]+/[^/]+/pull/[0-9]+' /tmp/spr_output.log 2>/dev/null | head -1)
           if [ -z "$PR_URL" ]; then
             echo "No PR URL found — fallback step will handle cost reporting"
@@ -994,9 +1435,13 @@ jobs:
           elapsed = int(time.time()) - _st
           output_text = open("/tmp/spr_output.log").read() if os.path.exists("/tmp/spr_output.log") else ""
           import subprocess as _sp, re as _re
-          _dp = _sp.run('git diff $(git merge-base HEAD origin/main) HEAD 2>/dev/null || echo ""', shell=True, capture_output=True, text=True)
+          # SHA written by resolve.py/setup_branch() after branching — reflects
+          # the true diff base regardless of what the workflow checked out.
+          _base = open('/tmp/agent_start_sha').read().strip() if os.path.exists('/tmp/agent_start_sha') else None
+          _base_ref = _base or '$(git merge-base HEAD origin/main)'
+          _dp = _sp.run(f'git diff {_base_ref} HEAD 2>/dev/null || echo ""', shell=True, capture_output=True, text=True)
           diff_text = _dp.stdout or ''
-          _ss = _sp.run('git diff --shortstat $(git merge-base HEAD origin/main) HEAD 2>/dev/null || echo ""', shell=True, capture_output=True, text=True)
+          _ss = _sp.run(f'git diff --shortstat {_base_ref} HEAD 2>/dev/null || echo ""', shell=True, capture_output=True, text=True)
           shortstat = _ss.stdout.strip()
           loc_changed = 0
           _m = _re.search(r"(\d+) insertion", shortstat)
@@ -1021,6 +1466,146 @@ jobs:
           ]
           _tbl = ['---', '', '### 💰 Cost', '', '| Metric | Value |', '|--------|-------|']
           _tbl += [f'| {k} | {v} |' for k, v in rows]
+          # --- Cumulative cost tracking ---
+          # Fetch prior cost tables from linked issue comments and sum up costs.
+          import subprocess as _sp2, re as _re2, json as _json2, os as _os2
+
+          def _extract_costs_from_text(text):
+              """Extract (cost, loc_ins, loc_del, input_tokens, output_tokens) from cost table text."""
+              total_cost = 0.0
+              total_ins = 0; total_del = 0
+              total_in_tok = 0; total_out_tok = 0
+              # Find all cost entries: **$X.XX**
+              # IMPORTANT: This regex matches the bold-dollar pattern used ONLY in the per-step
+              # "### 💰 Cost" table (e.g. "| **Cost** | **$0.52** |"). The "### 📊 Feature total"
+              # cumulative table intentionally uses bare "$X.XX" (no ** bold markers) and the row
+              # label "Cumulative cost" (not "Cost") so that future runs do NOT double-count it here.
+              # Do NOT reformat the cumulative table to use **bold** values or rename the row to "Cost".
+              for m in _re2.finditer(r'\*\*\$([0-9]+\.[0-9]+)\*\*', text):
+                  total_cost += float(m.group(1))
+              # Find LOC from Diff rows: "N insertions(+), M deletions(-)"
+              for m in _re2.finditer(r'\| Diff \|[^|]*\|', text):
+                  diff_cell = m.group(0)
+                  ins = _re2.search(r'(\d+) insertion', diff_cell)
+                  if ins: total_ins += int(ins.group(1))
+                  dl = _re2.search(r'(\d+) deletion', diff_cell)
+                  if dl: total_del += int(dl.group(1))
+              # Find token counts from Input/Output rows
+              for m in _re2.finditer(r'\| Input \| ([0-9.]+)([KM]?) tokens \|', text):
+                  v = float(m.group(1))
+                  sfx = m.group(2)
+                  if sfx == 'K': v *= 1000
+                  elif sfx == 'M': v *= 1_000_000
+                  total_in_tok += int(v)
+              for m in _re2.finditer(r'\| Output \| ([0-9.]+)([KM]?) tokens \|', text):
+                  v = float(m.group(1))
+                  sfx = m.group(2)
+                  if sfx == 'K': v *= 1000
+                  elif sfx == 'M': v *= 1_000_000
+                  total_out_tok += int(v)
+              return total_cost, total_ins, total_del, total_in_tok, total_out_tok
+
+          # Try to get the linked issue number from the PR body (Fixes/Closes/Resolves #N)
+          _repo = _os2.environ.get('GITHUB_REPOSITORY', '')
+          _pr_url_file = '/tmp/spr_output.log'
+          _pr_body = ''
+          _linked_issue_num = None
+
+          try:
+              _pr_url_raw = ''
+              if _os2.path.exists(_pr_url_file):
+                  _pr_url_raw = open(_pr_url_file).read()
+              _pr_url_m = _re2.search(r'https://github\.com/[^/]+/[^/]+/pull/([0-9]+)', _pr_url_raw)
+              if _pr_url_m:
+                  _pr_num = _pr_url_m.group(1)
+                  _pr_body_r = _sp2.run(
+                      ['gh', 'pr', 'view', _pr_num, '--repo', _repo, '--json', 'body', '--jq', '.body'],
+                      capture_output=True, text=True
+                  )
+                  if _pr_body_r.returncode == 0:
+                      _pr_body = _pr_body_r.stdout.strip()
+              # Extract linked issue from PR body
+              _fix_m = _re2.search(r'(?:Fixes|Closes|Resolves)\s+#([0-9]+)', _pr_body, _re2.IGNORECASE)
+              if _fix_m:
+                  _linked_issue_num = _fix_m.group(1)
+          except Exception as _e2:
+              pass
+
+          # Fetch prior cost tables from linked issue comments and PR body
+          _prior_costs = []
+          _prior_total_cost = 0.0
+          _prior_total_ins = 0; _prior_total_del = 0
+          _prior_total_in_tok = 0; _prior_total_out_tok = 0
+          _all_prior_text = _pr_body  # start with current PR body (prior runs appended there)
+
+          if _linked_issue_num and _repo:
+              try:
+                  _comments_r = _sp2.run(
+                      ['gh', 'api', f'repos/{_repo}/issues/{_linked_issue_num}/comments', '--jq', '.[].body'],
+                      capture_output=True, text=True
+                  )
+                  if _comments_r.returncode == 0:
+                      _all_prior_text += '\n' + _comments_r.stdout
+                      # Also include the issue body itself
+                      _issue_r = _sp2.run(
+                          ['gh', 'api', f'repos/{_repo}/issues/{_linked_issue_num}', '--jq', '.body'],
+                          capture_output=True, text=True
+                      )
+                      if _issue_r.returncode == 0:
+                          _all_prior_text += '\n' + _issue_r.stdout
+              except Exception:
+                  pass
+
+          # Count cost tables across all prior text (skip Feature total sections)
+          _num_prior = len(_re2.findall(r'### 💰 Cost', _all_prior_text))
+          if _num_prior > 0:
+              _pc, _pi, _pd, _pit, _pot = _extract_costs_from_text(_all_prior_text)
+              _prior_total_cost = _pc
+              _prior_total_ins = _pi
+              _prior_total_del = _pd
+              _prior_total_in_tok = _pit
+              _prior_total_out_tok = _pot
+              _prior_costs = list(range(_num_prior))  # just count
+
+          # Compute cumulative totals (prior + current step)
+          _cum_steps = len(_prior_costs) + 1
+          _cum_cost = _prior_total_cost + cost
+          _cum_ins = _prior_total_ins + loc_changed  # loc_changed is insertions+deletions this step
+          _cum_in_tok = _prior_total_in_tok + input_tokens
+          _cum_out_tok = _prior_total_out_tok + output_tokens
+
+          # Only append cumulative section if there are prior steps
+          if len(_prior_costs) > 0 and _cum_cost > 0:
+              def _fmt_loc_c(n):
+                  if n >= 1_000_000: return f"{n/1_000_000:.1f}M"
+                  if n >= 1_000: return f"{n/1_000:.1f}k"
+                  return str(n)
+              _cum_loc_per_dollar = int(_cum_ins / _cum_cost) if _cum_cost > 0 and _cum_ins > 0 else 0
+              # FORMATTING NOTE: The cumulative table uses bare "$X.XX" (no ** bold markers)
+              # and the row label "Cumulative cost" (not "Cost"). This is intentional:
+              #   - _extract_costs_from_text() only picks up **$X.XX** (bold) patterns, which
+              #     appear exclusively in the per-step "### 💰 Cost" table.
+              #   - If you change the cost value here to **bold** or rename the row to "Cost",
+              #     future runs will double-count this cumulative figure when summing prior steps.
+              _ctbl = [
+                  '',
+                  f'### 📊 Feature total ({_cum_steps} steps)',
+                  '',
+                  '| Metric | Value |',
+                  '|--------|-------|',
+                  f'| Cumulative cost | ${_cum_cost:.2f} |',
+              ]
+              if _cum_ins > 0:
+                  _ctbl.append(f'| LOC | ~{_fmt_loc_c(_cum_ins)} (estimate) |')
+              if _cum_loc_per_dollar > 0:
+                  _ctbl.append(f'| LOC/$ | ~{_fmt_loc_c(_cum_loc_per_dollar)} loc/$ |')
+              if _cum_cost > 0 and diff_text:
+                  _ctbl.append(f'| Info/$ | {_fmt_bpd(diff_text, _cum_cost)} |')
+              if _cum_in_tok > 0:
+                  _ctbl.append(f'| Input | {_fmt_tok(_cum_in_tok)} tokens |')
+              if _cum_out_tok > 0:
+                  _ctbl.append(f'| Output | {_fmt_tok(_cum_out_tok)} tokens |')
+              _tbl += _ctbl
           open('/tmp/cost_table.txt', 'w').write('\n'.join(_tbl))
           PYEOF
 
@@ -1043,9 +1628,12 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
         run: |
-          # Sentinel: if cost was embedded in PR body, skip
+          # Fallback: primary paths (resolve.py success comment, Post result comment
+          # failure without draft PR, Append cost to PR) already set cost_embedded.
+          # This only fires for true edge cases (e.g., resolve.py crashed before
+          # posting its success comment, or the Post result comment step itself failed).
           if [ -f /tmp/cost_embedded ]; then
-            echo "Cost already embedded in main comment — skipping fallback"
+            echo "Cost already reported — skipping fallback"
             exit 0
           fi
           ISSUE_NUMBER=${{ github.event.issue.number || github.event.pull_request.number }}
@@ -1081,11 +1669,9 @@ jobs:
           print(fmt(${INPUT_TOKENS}), fmt(${OUTPUT_TOKENS}), sep='\t')
           ")
           {
-            echo "⚠️ Agent did not complete — partial cost:"
-            echo ""
             echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
             echo ""
-            echo "---"
+            echo "⚠️ Agent did not complete — partial cost:"
             echo ""
             echo "### 💰 Cost"
             echo ""
@@ -1120,6 +1706,7 @@ jobs:
       - name: Checkout target repository
         uses: actions/checkout@v5
         with:
+          token: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
           fetch-depth: 0
 
       - name: Checkout remote-dev-bot config
@@ -1141,6 +1728,13 @@ jobs:
 
       - name: Install dependencies
         run: pip install PyYAML litellm
+
+      - name: Generate repo index
+        run: |
+          python3 .remote-dev-bot/lib/generate_index.py > /tmp/rdb-index.md
+          EXTRA_FILES_RAW='${{ needs.parse.outputs.extra_files }}'
+          RDB_EXTRA_FILES=$(python3 -c "import json,sys; raw=sys.argv[1]; files=json.loads(raw) if raw and raw not in ('null','') else []; files.append('/tmp/rdb-index.md'); print(json.dumps(files))" "$EXTRA_FILES_RAW")
+          echo "RDB_EXTRA_FILES=$RDB_EXTRA_FILES" >> "$GITHUB_ENV"
 
       - name: Determine API key
         id: apikey
@@ -1286,7 +1880,7 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          EXTRA_FILES: ${{ needs.parse.outputs.extra_files }}
+          EXTRA_FILES: ${{ env.RDB_EXTRA_FILES }}
           REVIEW_MAX_ITERATIONS: ${{ needs.parse.outputs.review_max_iterations }}
           REVIEW_CONTEXT_KEEP_TOOL_RESULTS: ${{ needs.parse.outputs.review_context_keep_tool_results }}
           REVIEW_WRAPUP_ENABLED: ${{ needs.parse.outputs.graceful_wrapup_enabled }}
@@ -1317,7 +1911,6 @@ jobs:
           # Graceful wrapup settings
           wrapup_enabled = os.environ.get("REVIEW_WRAPUP_ENABLED", "true").lower() == "true"
           wrapup_iteration = int(os.environ.get("REVIEW_WRAPUP_ITERATION", "0") or "0")
-          wrapup_injected = False
 
           # Context trimming
           context_keep_tool_results = int(os.environ.get("REVIEW_CONTEXT_KEEP_TOOL_RESULTS", "0") or "0")
@@ -1634,7 +2227,7 @@ jobs:
               # Graceful wrapup: at 80% of max_iterations, inject a user message
               # telling the agent to wrap up and call submit_review with what it has.
               if (wrapup_enabled and wrapup_iteration > 0
-                      and not wrapup_injected and iteration + 1 >= wrapup_iteration):
+                      and iteration + 1 >= wrapup_iteration):
                   remaining = max_iterations - (iteration + 1)
                   messages.append({
                       "role": "user",
@@ -1646,7 +2239,6 @@ jobs:
                           "Do not start new lines of inquiry."
                       ),
                   })
-                  wrapup_injected = True
 
           # Save usage data for the cost comment step
           with open("/tmp/llm_usage.json", "w") as f:
@@ -1816,6 +2408,338 @@ jobs:
             --repo "${{ github.repository }}" \
             --body-file /tmp/cost_comment_fallback.md
 
+  # --- Mode: reconcile — rebase PR onto base branch, resolve conflicts, force-push ---
+  reconcile:
+    needs: parse
+    if: needs.parse.outputs.mode == 'reconcile'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Generate app token
+        if: vars.RDB_APP_ID != ''
+        uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          app-id: ${{ vars.RDB_APP_ID }}
+          private-key: ${{ secrets.RDB_APP_PRIVATE_KEY }}
+
+      - name: Checkout target repository
+        uses: actions/checkout@v5
+        with:
+          token: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+          fetch-depth: 0
+
+      - name: Checkout remote-dev-bot lib
+        uses: actions/checkout@v5
+        with:
+          repository: gnovak/remote-dev-bot
+          token: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+          ref: ${{ inputs.rdb_ref }}
+          path: .remote-dev-bot
+          sparse-checkout: |
+            /lib/
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Determine API key
+        id: apikey
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+        run: |
+          MODEL="${{ needs.parse.outputs.model }}"
+          ALIAS="${{ needs.parse.outputs.alias }}"
+          ISSUE_NUMBER="${{ github.event.issue.number || github.event.pull_request.number }}"
+
+          MODEL_HEADER="🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
+          NO_API_KEY_WARNING="⚠️ **No API key configured for this model.**"
+          post_no_api_key_comment() {
+            local secret_name="$1"
+            {
+              printf '%s\n\n' "${MODEL_HEADER}"
+              printf '%s\n\n' "${NO_API_KEY_WARNING}"
+              printf 'The selected model \`%s\` (\`%s\`) requires an \`%s\` secret, but none was found.\n\n' "${ALIAS}" "${MODEL}" "${secret_name}"
+              printf '**To fix:** Add your API key as a repository secret:\n'
+              printf '\`\`\`bash\n'
+              printf 'gh secret set %s --repo ${{ github.repository }}\n' "${secret_name}"
+              printf '\`\`\`\n'
+              printf 'Then re-trigger the bot by commenting the same command again.\n'
+            } > /tmp/no_api_key_comment.md
+            gh issue comment "$ISSUE_NUMBER" \
+              --repo "${{ github.repository }}" \
+              --body-file /tmp/no_api_key_comment.md
+          }
+
+          if [[ "$MODEL" == anthropic/* ]]; then
+            API_KEY="${{ secrets.ANTHROPIC_API_KEY }}"
+            if [[ -z "$API_KEY" ]]; then
+              post_no_api_key_comment "ANTHROPIC_API_KEY"
+              echo "::error::No ANTHROPIC_API_KEY secret configured for model: $MODEL"
+              exit 1
+            fi
+            echo "key=$API_KEY" >> "$GITHUB_OUTPUT"
+          elif [[ "$MODEL" == openai/* ]]; then
+            API_KEY="${{ secrets.OPENAI_API_KEY }}"
+            if [[ -z "$API_KEY" ]]; then
+              post_no_api_key_comment "OPENAI_API_KEY"
+              echo "::error::No OPENAI_API_KEY secret configured for model: $MODEL"
+              exit 1
+            fi
+            echo "key=$API_KEY" >> "$GITHUB_OUTPUT"
+          elif [[ "$MODEL" == gemini/* ]]; then
+            API_KEY="${{ secrets.GEMINI_API_KEY }}"
+            if [[ -z "$API_KEY" ]]; then
+              post_no_api_key_comment "GEMINI_API_KEY"
+              echo "::error::No GEMINI_API_KEY secret configured for model: $MODEL"
+              exit 1
+            fi
+            echo "key=$API_KEY" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Unknown model provider for: $MODEL"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: pip install PyYAML litellm
+
+      - name: Verify this is a PR
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+        run: |
+          PR_NUMBER=${{ github.event.issue.number || github.event.pull_request.number }}
+          IS_PR=${{ (github.event.issue.pull_request || github.event.pull_request) && 'true' || 'false' }}
+          if [[ "$IS_PR" != "true" ]]; then
+            ALIAS="${{ needs.parse.outputs.alias }}"
+            MODEL="${{ needs.parse.outputs.model }}"
+            printf '🤖 **Model:** `%s` (`%s`)\n\n⚠️ `/agent-reconcile` only works on pull requests, not issues.\n' \
+              "${ALIAS}" "${MODEL}" > /tmp/reconcile_not_pr.md
+            gh issue comment "$PR_NUMBER" \
+              --repo "${{ github.repository }}" \
+              --body-file /tmp/reconcile_not_pr.md
+            exit 1
+          fi
+
+      - name: Reconcile PR
+        env:
+          LLM_API_KEY: ${{ steps.apikey.outputs.key }}
+          LLM_MODEL: ${{ needs.parse.outputs.model }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+          GITHUB_USERNAME: ${{ github.repository_owner }}
+          GIT_USERNAME: ${{ github.repository_owner }}
+          PR_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          MAX_ITERATIONS: ${{ needs.parse.outputs.max_iterations }}
+          WRAPUP_ENABLED: ${{ needs.parse.outputs.graceful_wrapup_enabled }}
+          WRAPUP_ITERATION: ${{ needs.parse.outputs.graceful_wrapup_iteration }}
+          STATUS_LOG_INTERVAL: ${{ needs.parse.outputs.status_log_interval }}
+          ALIAS: ${{ needs.parse.outputs.alias }}
+          EXTRA_FILES: ${{ needs.parse.outputs.extra_files }}
+          EXTRA_INSTRUCTIONS: ${{ needs.parse.outputs.extra_instructions }}
+          MODEL_EXTRA_INSTRUCTIONS: ${{ needs.parse.outputs.model_extra_instructions }}
+        run: |
+          PR_NUMBER="${{ github.event.issue.number || github.event.pull_request.number }}"
+
+          # Determine base branch from the PR
+          BASE_BRANCH=$(gh pr view "$PR_NUMBER" --json baseRefName --jq '.baseRefName')
+          export BASE_BRANCH
+          echo "Reconciling PR #${PR_NUMBER} onto base branch: ${BASE_BRANCH}"
+
+          TIMEOUT_MINUTES="${{ needs.parse.outputs.timeout_minutes }}"
+          TIMEOUT_SECONDS=$((TIMEOUT_MINUTES * 60))
+          echo "Reconcile timeout: ${TIMEOUT_MINUTES} minutes"
+          echo $(date +%s) > /tmp/start_time
+
+          timeout --kill-after=60 "$TIMEOUT_SECONDS" \
+            python3 .remote-dev-bot/lib/reconcile.py
+          RECONCILE_EXIT_CODE=$?
+
+          if [[ $RECONCILE_EXIT_CODE -eq 124 ]]; then
+            echo "::warning::Reconciler timed out after ${TIMEOUT_MINUTES} minutes. Cleanup steps will still run."
+          fi
+
+          exit $RECONCILE_EXIT_CODE
+
+      - name: Post result comment
+        if: always()
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+        run: |
+          PR_NUMBER=${{ github.event.issue.number || github.event.pull_request.number }}
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          if [[ ! -f /tmp/resolve_status.json ]]; then
+            ALIAS="${{ needs.parse.outputs.alias }}"
+            MODEL="${{ needs.parse.outputs.model }}"
+            {
+              echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
+              echo ""
+              echo "### ⚠️ Reconcile agent exited unexpectedly"
+              echo ""
+              echo "See the [workflow run logs]($RUN_URL) for full details."
+            } > /tmp/failure_comment.md
+            gh pr comment "$PR_NUMBER" \
+              --repo "${{ github.repository }}" \
+              --body-file /tmp/failure_comment.md
+            exit 0
+          fi
+
+          SUCCESS=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')); print('true' if d.get('success') else 'false')")
+          EXPLANATION=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')); print(d.get('explanation',''))")
+
+          if [[ "$SUCCESS" == "false" ]]; then
+            ALIAS="${{ needs.parse.outputs.alias }}"
+            MODEL="${{ needs.parse.outputs.model }}"
+            {
+              echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
+              echo ""
+              echo "### ⚠️ Reconcile could not be completed"
+              echo ""
+              if [[ -n "$EXPLANATION" ]]; then
+                echo "$EXPLANATION"
+                echo ""
+              fi
+              echo "See the [workflow run logs]($RUN_URL) for full details."
+            } > /tmp/failure_comment.md
+            gh pr comment "$PR_NUMBER" \
+              --repo "${{ github.repository }}" \
+              --body-file /tmp/failure_comment.md
+          fi
+          # Success case: reconcile.py already posted the success comment
+
+      - name: Write step summary
+        if: always()
+        env:
+          ALIAS: ${{ needs.parse.outputs.alias }}
+          LLM_MODEL: ${{ needs.parse.outputs.model }}
+        run: |
+          if [ -f /tmp/llm_usage.json ]; then
+            cost=$(python3 -c "import json; d=json.load(open('/tmp/llm_usage.json')); print(f\"\${d.get('cost',0):.2f}\")")
+            iters=$(python3 -c "import json; d=json.load(open('/tmp/llm_usage.json')); print(d.get('iterations',0))")
+          else
+            cost="unknown"
+            iters="unknown"
+          fi
+          if [ -f /tmp/resolve_status.json ]; then
+            success=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')); print('✅' if d.get('success') else '❌')")
+            explanation=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')); print(d.get('explanation','')[:200])")
+          else
+            success="❓"
+            explanation="No status recorded"
+          fi
+          cat >> $GITHUB_STEP_SUMMARY << EOF
+          ## Reconcile Run Summary
+          | | |
+          |---|---|
+          | **Result** | $success |
+          | **Cost** | \$$cost |
+          | **Iterations** | $iters |
+          | **Model** | ${{ env.ALIAS }} (${{ env.LLM_MODEL }}) |
+
+          **Status:** $explanation
+          EOF
+
+      - name: Post cost comment
+        if: always()
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+        run: |
+          PR_NUMBER=${{ github.event.issue.number || github.event.pull_request.number }}
+          MODEL="${{ needs.parse.outputs.model }}"
+          ALIAS="${{ needs.parse.outputs.alias }}"
+          MAX_ITER="${{ needs.parse.outputs.max_iterations }}"
+
+          python3 << 'PYEOF'
+          import json, math, os, gzip, time
+          def _fmt_tok(n):
+              n = int(n)
+              if n >= 1_000_000:
+                  v = n / 1_000_000
+                  return f"{round(v)}M" if v >= 10 else f"{round(v, 1)}M"
+              elif n >= 1_000:
+                  v = n / 1_000
+                  return f"{round(v)}K" if v >= 10 else f"{round(v, 1)}K"
+              return str(n)
+          def _fmt_ela(s):
+              s = int(s)
+              return f"{s // 60}m {s % 60}s" if s >= 60 else f"{s}s"
+          def _fmt_bpd(text, cost):
+              if cost <= 0: return 'N/A'
+              data = text.encode('utf-8') if isinstance(text, str) else text
+              bpd = (len(gzip.compress(data)) * 8) / cost  # bits per dollar
+              if bpd >= 1_000_000: return f"{bpd / 1_000_000:.1f} Mbit/$"
+              return f"{bpd / 1_000:.1f} Kbit/$"
+          if os.path.exists("/tmp/llm_usage.json"):
+              _d = json.load(open("/tmp/llm_usage.json"))
+              input_tokens = _d.get('input_tokens', 0)
+              output_tokens = _d.get('output_tokens', 0)
+              cost = float(_d.get('cost') or 0)
+              iterations = _d.get('iterations', 0)
+          else:
+              input_tokens = output_tokens = 0; cost = 0.0; iterations = 0
+          _max_iter_str = os.environ.get("MAX_ITER", "") or ""
+          _max_iter = int(_max_iter_str) if _max_iter_str.isdigit() and int(_max_iter_str) > 0 else 0
+          iterations_fmt = f"{iterations} / {_max_iter}" if _max_iter > 0 else str(iterations)
+          try:
+              _st = int(open('/tmp/start_time').read().strip())
+          except Exception:
+              _st = int(time.time())
+          elapsed = int(time.time()) - _st
+          import subprocess as _sp, re as _re
+          # SHA written by reconcile.py/setup_branch() after branching — reflects
+          # the true diff base regardless of what the workflow checked out.
+          _base = open('/tmp/agent_start_sha').read().strip() if os.path.exists('/tmp/agent_start_sha') else None
+          _base_ref = _base or '$(git merge-base HEAD origin/main)'
+          _dp = _sp.run(f'git diff {_base_ref} HEAD 2>/dev/null || echo ""', shell=True, capture_output=True, text=True)
+          diff_text = _dp.stdout or ''
+          _ss = _sp.run(f'git diff --shortstat {_base_ref} HEAD 2>/dev/null || echo ""', shell=True, capture_output=True, text=True)
+          shortstat = _ss.stdout.strip()
+          loc_changed = 0
+          _m = _re.search(r"(\d+) insertion", shortstat)
+          if _m: loc_changed += int(_m.group(1))
+          _m = _re.search(r"(\d+) deletion", shortstat)
+          if _m: loc_changed += int(_m.group(1))
+          bits_text = diff_text
+          rounded = math.ceil(cost * 100) / 100
+          def _fmt_loc(n):
+              if n >= 1_000_000: return f"{n/1_000_000:.1f}M"
+              if n >= 1_000: return f"{n/1_000:.1f}k"
+              return str(n)
+          alias = os.environ.get("ALIAS", "")
+          model = os.environ.get("MODEL", "")
+          rows = [
+              ('Time', _fmt_ela(elapsed)),
+              ('Iterations', iterations_fmt),
+              ('Input', _fmt_tok(input_tokens) + ' tokens'),
+              ('Output', _fmt_tok(output_tokens) + ' tokens'),
+              ('Diff', shortstat if shortstat else 'N/A'),
+              ('LOC/$', f'{_fmt_loc(int(loc_changed / cost))} loc/$' if cost > 0 and loc_changed > 0 else 'N/A'),
+              ('Info/$', _fmt_bpd(bits_text, cost)),
+              ('**Cost**', f'**${rounded:.2f}**'),
+          ]
+          lines = [
+              f'🤖 **Model:** `{alias}` (`{model}`)',
+              '',
+              '---',
+              '',
+              '### 💰 Cost',
+              '',
+              '| Metric | Value |',
+              '|--------|-------|',
+          ]
+          lines += [f'| {k} | {v} |' for k, v in rows]
+          open('/tmp/cost_comment.md', 'w').write('\n'.join(lines) + '\n')
+          PYEOF
+
+          gh pr comment "$PR_NUMBER" \
+            --repo "${{ github.repository }}" \
+            --body-file /tmp/cost_comment.md
+
   # --- Mode: design — multi-round agentic loop with tool calling ---
   design:
     needs: parse
@@ -1832,8 +2756,39 @@ jobs:
           app-id: ${{ vars.RDB_APP_ID }}
           private-key: ${{ secrets.RDB_APP_PRIVATE_KEY }}
 
+      - name: Resolve checkout ref
+        id: resolve_ref
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+          TARGET_BRANCH_EXPLICIT: ${{ needs.parse.outputs.target_branch_explicit }}
+          TARGET_BRANCH: ${{ needs.parse.outputs.target_branch }}
+        run: |
+          ISSUE_NUMBER="${{ github.event.issue.number || github.event.pull_request.number }}"
+          ISSUE_TYPE="${{ (github.event.issue.pull_request || github.event.pull_request) && 'pr' || 'issue' }}"
+          # For PR triggers with no explicit branch: check out the PR head (the proposed changes).
+          # For issue triggers: check out the configured target_branch.
+          if [[ "$ISSUE_TYPE" == "pr" && "$TARGET_BRANCH_EXPLICIT" != "true" ]]; then
+            REF=$(gh pr view "$ISSUE_NUMBER" --json headRefName --jq '.headRefName')
+          else
+            REF="$TARGET_BRANCH"
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "Resolved checkout ref: $REF (issue_type=$ISSUE_TYPE)"
+
       - name: Checkout target repository
         uses: actions/checkout@v5
+        with:
+          token: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+          ref: ${{ steps.resolve_ref.outputs.ref }}
+
+      - name: Capture checkout info
+        id: checkout_info
+        run: |
+          BRANCH=$(git rev-parse --abbrev-ref HEAD)
+          SHA=$(git rev-parse --short HEAD)
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Checked out branch=$BRANCH sha=$SHA"
 
       - name: Checkout remote-dev-bot config
         uses: actions/checkout@v5
@@ -1854,6 +2809,13 @@ jobs:
 
       - name: Install dependencies
         run: pip install PyYAML litellm
+
+      - name: Generate repo index
+        run: |
+          python3 .remote-dev-bot/lib/generate_index.py > /tmp/rdb-index.md
+          EXTRA_FILES_RAW='${{ needs.parse.outputs.extra_files }}'
+          RDB_EXTRA_FILES=$(python3 -c "import json,sys; raw=sys.argv[1]; files=json.loads(raw) if raw and raw not in ('null','') else []; files.append('/tmp/rdb-index.md'); print(json.dumps(files))" "$EXTRA_FILES_RAW")
+          echo "RDB_EXTRA_FILES=$RDB_EXTRA_FILES" >> "$GITHUB_ENV"
 
       - name: Determine API key
         id: apikey
@@ -1955,7 +2917,7 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          EXTRA_FILES: ${{ needs.parse.outputs.extra_files }}
+          EXTRA_FILES: ${{ env.RDB_EXTRA_FILES }}
           DESIGN_MAX_ITERATIONS: ${{ needs.parse.outputs.design_max_iterations }}
           DESIGN_CONTEXT_KEEP_TOOL_RESULTS: ${{ needs.parse.outputs.design_context_keep_tool_results }}
           DESIGN_WRAPUP_ENABLED: ${{ needs.parse.outputs.graceful_wrapup_enabled }}
@@ -1987,7 +2949,6 @@ jobs:
           # Graceful wrapup settings
           wrapup_enabled = os.environ.get("DESIGN_WRAPUP_ENABLED", "true").lower() == "true"
           wrapup_iteration = int(os.environ.get("DESIGN_WRAPUP_ITERATION", "0") or "0")
-          wrapup_injected = False
 
           # Context trimming
           context_keep_tool_results = int(os.environ.get("DESIGN_CONTEXT_KEEP_TOOL_RESULTS", "0") or "0")
@@ -2266,7 +3227,7 @@ jobs:
               # Graceful wrapup: at 80% of max_iterations, inject a user message
               # telling the agent to wrap up and call submit_analysis with what it has.
               if (wrapup_enabled and wrapup_iteration > 0
-                      and not wrapup_injected and iteration + 1 >= wrapup_iteration):
+                      and iteration + 1 >= wrapup_iteration):
                   remaining = max_iterations - (iteration + 1)
                   messages.append({
                       "role": "user",
@@ -2278,7 +3239,6 @@ jobs:
                           "Do not start new lines of inquiry."
                       ),
                   })
-                  wrapup_injected = True
 
           # Save usage data for the cost comment step
           with open("/tmp/llm_usage.json", "w") as f:
@@ -2310,7 +3270,9 @@ jobs:
           ISSUE_NUMBER=${{ github.event.issue.number || github.event.pull_request.number }}
           ALIAS="${{ needs.parse.outputs.alias }}"
           MODEL="${{ needs.parse.outputs.model }}"
-          MODEL_HEADER="🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
+          BRANCH="${{ steps.checkout_info.outputs.branch }}"
+          SHA="${{ steps.checkout_info.outputs.sha }}"
+          MODEL_HEADER="🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`) · 📍 **Branch:** \`${BRANCH}\` (\`${SHA}\`)"
 
           # Generate cost table (writes /tmp/cost_table.txt)
           python3 << 'PYEOF'
@@ -2476,8 +3438,30 @@ jobs:
           app-id: ${{ vars.RDB_APP_ID }}
           private-key: ${{ secrets.RDB_APP_PRIVATE_KEY }}
 
+      - name: Resolve checkout ref
+        id: resolve_ref
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+          TARGET_BRANCH_EXPLICIT: ${{ needs.parse.outputs.target_branch_explicit }}
+          TARGET_BRANCH: ${{ needs.parse.outputs.target_branch }}
+        run: |
+          ISSUE_NUMBER="${{ github.event.issue.number || github.event.pull_request.number }}"
+          ISSUE_TYPE="${{ (github.event.issue.pull_request || github.event.pull_request) && 'pr' || 'issue' }}"
+          # For PR triggers with no explicit branch: check out the PR head (the proposed changes).
+          # For issue triggers: check out the configured target_branch.
+          if [[ "$ISSUE_TYPE" == "pr" && "$TARGET_BRANCH_EXPLICIT" != "true" ]]; then
+            REF=$(gh pr view "$ISSUE_NUMBER" --json headRefName --jq '.headRefName')
+          else
+            REF="$TARGET_BRANCH"
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "Resolved checkout ref: $REF (issue_type=$ISSUE_TYPE)"
+
       - name: Checkout target repository
         uses: actions/checkout@v5
+        with:
+          token: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+          ref: ${{ steps.resolve_ref.outputs.ref }}
 
       - name: Checkout remote-dev-bot config
         uses: actions/checkout@v5
@@ -2498,6 +3482,13 @@ jobs:
 
       - name: Install dependencies
         run: pip install PyYAML litellm
+
+      - name: Generate repo index
+        run: |
+          python3 .remote-dev-bot/lib/generate_index.py > /tmp/rdb-index.md
+          EXTRA_FILES_RAW='${{ needs.parse.outputs.extra_files }}'
+          RDB_EXTRA_FILES=$(python3 -c "import json,sys; raw=sys.argv[1]; files=json.loads(raw) if raw and raw not in ('null','') else []; files.append('/tmp/rdb-index.md'); print(json.dumps(files))" "$EXTRA_FILES_RAW")
+          echo "RDB_EXTRA_FILES=$RDB_EXTRA_FILES" >> "$GITHUB_ENV"
 
       - name: Determine API key
         id: apikey
@@ -2606,7 +3597,7 @@ jobs:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
           MAX_ITERATIONS: ${{ needs.parse.outputs.workshop_max_iterations }}
           COUNCIL_MODELS: ${{ needs.parse.outputs.council_models }}
-          EXTRA_FILES: ${{ needs.parse.outputs.extra_files }}
+          EXTRA_FILES: ${{ env.RDB_EXTRA_FILES }}
           WRAPUP_ENABLED: ${{ needs.parse.outputs.graceful_wrapup_enabled }}
           WRAPUP_ITERATION: ${{ needs.parse.outputs.graceful_wrapup_iteration }}
         run: |
@@ -2785,6 +3776,996 @@ jobs:
             echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
             echo ""
             echo "---"
+            echo ""
+            echo "### 💰 Cost"
+            echo ""
+            echo "| Metric | Value |"
+            echo "|--------|-------|"
+            echo "| Time | ${ELAPSED_FMT} |"
+            echo "| Iterations | ${ITERATIONS_FMT} |"
+            echo "| Input | ${INPUT_TOKENS_FMT} tokens |"
+            echo "| Output | ${OUTPUT_TOKENS_FMT} tokens |"
+            printf "| **Cost** | **\$%s** |\n" "$ROUNDED"
+          } > /tmp/cost_comment_fallback.md
+          gh issue comment "$ISSUE_NUMBER" \
+            --repo "${{ github.repository }}" \
+            --body-file /tmp/cost_comment_fallback.md
+
+  # --- Mode: delegate — full design-to-implementation cycle with no human pauses ---
+  delegate:
+    needs: parse
+    if: needs.parse.outputs.mode == 'delegate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Generate app token
+        if: vars.RDB_APP_ID != ''
+        uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          app-id: ${{ vars.RDB_APP_ID }}
+          private-key: ${{ secrets.RDB_APP_PRIVATE_KEY }}
+
+      - name: Checkout target repository
+        uses: actions/checkout@v5
+        with:
+          token: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+          ref: ${{ needs.parse.outputs.target_branch }}
+
+      - name: Checkout remote-dev-bot config
+        uses: actions/checkout@v5
+        with:
+          repository: gnovak/remote-dev-bot
+          token: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+          ref: ${{ inputs.rdb_ref }}
+          path: .remote-dev-bot
+          sparse-checkout: |
+            /remote-dev-bot.yaml
+            /lib/
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install PyYAML litellm
+
+      - name: Generate repo index
+        run: |
+          python3 .remote-dev-bot/lib/generate_index.py > /tmp/rdb-index.md
+          EXTRA_FILES_RAW='${{ needs.parse.outputs.extra_files }}'
+          RDB_EXTRA_FILES=$(python3 -c "import json,sys; raw=sys.argv[1]; files=json.loads(raw) if raw and raw not in ('null','') else []; files.append('/tmp/rdb-index.md'); print(json.dumps(files))" "$EXTRA_FILES_RAW")
+          echo "RDB_EXTRA_FILES=$RDB_EXTRA_FILES" >> "$GITHUB_ENV"
+
+      - name: Determine API key
+        id: apikey
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+        run: |
+          MODEL="${{ needs.parse.outputs.model }}"
+          ALIAS="${{ needs.parse.outputs.alias }}"
+          ISSUE_NUMBER="${{ github.event.issue.number || github.event.pull_request.number }}"
+
+          MODEL_HEADER="🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
+          NO_API_KEY_WARNING="⚠️ **No API key configured for this model.**"
+          post_no_api_key_comment() {
+            local secret_name="$1"
+            {
+              printf '%s\n\n' "${MODEL_HEADER}"
+              printf '%s\n\n' "${NO_API_KEY_WARNING}"
+              printf 'The selected model \`%s\` (\`%s\`) requires an \`%s\` secret, but none was found.\n\n' "${ALIAS}" "${MODEL}" "${secret_name}"
+              printf '**To fix:** Add your API key as a repository secret:\n'
+              printf '\`\`\`bash\n'
+              printf 'gh secret set %s --repo ${{ github.repository }}\n' "${secret_name}"
+              printf '\`\`\`\n'
+              printf 'Then re-trigger the bot by commenting the same command again.\n'
+            } > /tmp/no_api_key_comment.md
+            gh issue comment "$ISSUE_NUMBER" \
+              --repo "${{ github.repository }}" \
+              --body-file /tmp/no_api_key_comment.md
+          }
+
+          if [[ "$MODEL" == anthropic/* ]]; then
+            API_KEY="${{ secrets.ANTHROPIC_API_KEY }}"
+            if [[ -z "$API_KEY" ]]; then
+              post_no_api_key_comment "ANTHROPIC_API_KEY"
+              echo "::error::No ANTHROPIC_API_KEY secret configured for model: $MODEL"
+              exit 1
+            fi
+            echo "key=$API_KEY" >> "$GITHUB_OUTPUT"
+          elif [[ "$MODEL" == openai/* ]]; then
+            API_KEY="${{ secrets.OPENAI_API_KEY }}"
+            if [[ -z "$API_KEY" ]]; then
+              post_no_api_key_comment "OPENAI_API_KEY"
+              echo "::error::No OPENAI_API_KEY secret configured for model: $MODEL"
+              exit 1
+            fi
+            echo "key=$API_KEY" >> "$GITHUB_OUTPUT"
+          elif [[ "$MODEL" == gemini/* ]]; then
+            API_KEY="${{ secrets.GEMINI_API_KEY }}"
+            if [[ -z "$API_KEY" ]]; then
+              post_no_api_key_comment "GEMINI_API_KEY"
+              echo "::error::No GEMINI_API_KEY secret configured for model: $MODEL"
+              exit 1
+            fi
+            echo "key=$API_KEY" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Unknown model provider for: $MODEL"
+            exit 1
+          fi
+
+      - name: Gather issue context
+        id: context
+        run: |
+          ISSUE_NUMBER=${{ github.event.issue.number || github.event.pull_request.number }}
+
+          ISSUE_JSON=$(gh api repos/${{ github.repository }}/issues/${ISSUE_NUMBER})
+          ISSUE_TITLE=$(echo "$ISSUE_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin)['title'])")
+          ISSUE_BODY=$(echo "$ISSUE_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin).get('body','') or '')")
+
+          COMMENTS_JSON=$(gh api "repos/${{ github.repository }}/issues/${ISSUE_NUMBER}/comments?per_page=100")
+          COMMENTS=$(echo "$COMMENTS_JSON" | python3 -c "
+          import sys, json
+          comments = json.load(sys.stdin)
+          for c in reversed(comments):
+              user = c['user']['login']
+              body = c.get('body','')
+              print(f'--- @{user} ---')
+              print(body)
+              print()
+          ")
+
+          echo "$ISSUE_TITLE" > /tmp/issue_title.txt
+          echo "$ISSUE_BODY" > /tmp/issue_body.txt
+          echo "$COMMENTS" > /tmp/issue_comments.txt
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+
+      # ===================================================================
+      # Stages 1-3: Design + Council Design Review + Design Revision
+      # ===================================================================
+      - name: Run delegate Stages 1-3 (design + council + revision)
+        id: delegate_design
+        env:
+          LLM_API_KEY: ${{ steps.apikey.outputs.key }}
+          LLM_MODEL: ${{ needs.parse.outputs.model }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          ISSUE_TYPE: ${{ (github.event.issue.pull_request || github.event.pull_request) && 'pr' || 'issue' }}
+          GITHUB_REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+          MAX_ITERATIONS: ${{ needs.parse.outputs.delegate_max_iterations }}
+          MAX_DESIGN_ITERATIONS: ${{ needs.parse.outputs.delegate_max_design_iterations }}
+          COUNCIL_MODELS: ${{ needs.parse.outputs.council_models }}
+          EXTRA_FILES: ${{ env.RDB_EXTRA_FILES }}
+          WRAPUP_ENABLED: ${{ needs.parse.outputs.graceful_wrapup_enabled }}
+          WRAPUP_ITERATION: ${{ needs.parse.outputs.graceful_wrapup_iteration }}
+          DESIGN_ROUNDS: ${{ needs.parse.outputs.design_rounds }}
+        run: |
+          date +%s > /tmp/start_time
+          python3 << 'PYEOF'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          sys.path.insert(0, ".remote-dev-bot/lib")
+
+          from workshop import run_delegate
+
+          model = os.environ["LLM_MODEL"]
+          alias = "${{ needs.parse.outputs.alias }}"
+          issue_number = os.environ["ISSUE_NUMBER"]
+          github_repo = os.environ["GITHUB_REPO"]
+          github_token = os.environ["GITHUB_TOKEN"]
+
+          max_iterations = int(os.environ.get("MAX_ITERATIONS", "15") or "15")
+          max_design_iterations = int(
+              os.environ.get("MAX_DESIGN_ITERATIONS", "") or max_iterations
+          )
+          wrapup_enabled = os.environ.get("WRAPUP_ENABLED", "true").lower() == "true"
+          wrapup_iteration = int(os.environ.get("WRAPUP_ITERATION", "0") or "0")
+          design_rounds = int(os.environ.get("DESIGN_ROUNDS", "1") or "1")
+
+          council_models = json.loads(os.environ.get("COUNCIL_MODELS", "[]") or "[]")
+
+          council_extra_instructions = "${{ needs.parse.outputs.extra_instructions }}"
+          model_extra_instructions = "${{ needs.parse.outputs.model_extra_instructions }}"
+          extra_instructions = "\n\n".join(p for p in [council_extra_instructions, model_extra_instructions] if p)
+
+          # Generate repository file listing
+          proc = subprocess.run(
+              ["git", "ls-files"],
+              capture_output=True, text=True
+          )
+          file_listing = proc.stdout.strip()
+          extra_context = f"## Repository File Listing\n\n```\n{file_listing}\n```"
+
+          # Read repo context files
+          context_files = json.loads(os.environ.get("EXTRA_FILES", "[]") or "[]")
+          for filepath in context_files:
+              if os.path.exists(filepath):
+                  with open(filepath) as f:
+                      content = f.read().strip()
+                  if content:
+                      extra_context += f"\n\n## File: {filepath}\n\n{content}"
+
+          with open("/tmp/issue_title.txt") as f:
+              issue_title = f.read().strip()
+          with open("/tmp/issue_body.txt") as f:
+              issue_body = f.read().strip()
+          with open("/tmp/issue_comments.txt") as f:
+              issue_comments = f.read().strip()
+
+          def post_comment(body):
+              proc = subprocess.run(
+                  ["gh", "issue", "comment", issue_number,
+                   "--repo", github_repo,
+                   "--body", body],
+                  env={**os.environ, "GH_TOKEN": github_token},
+                  capture_output=True, text=True,
+              )
+              if proc.returncode != 0:
+                  print(f"Warning: failed to post comment: {proc.stderr}", file=sys.stderr)
+
+          delegate_result = run_delegate(
+              model=model,
+              model_alias=alias,
+              council_models=council_models,
+              issue_title=issue_title,
+              issue_body=issue_body,
+              issue_comments=issue_comments,
+              extra_instructions=extra_instructions,
+              council_extra_instructions=council_extra_instructions,
+              extra_context=extra_context,
+              max_iterations=max_iterations,
+              max_design_iterations=max_design_iterations,
+              wrapup_enabled=wrapup_enabled,
+              wrapup_iteration=wrapup_iteration,
+              post_comment_fn=post_comment,
+              design_rounds=design_rounds,
+          )
+
+          # Save usage data
+          usage_data = {
+              "input_tokens": delegate_result.get("total_input_tokens", 0),
+              "output_tokens": delegate_result.get("total_output_tokens", 0),
+              "cost": delegate_result.get("total_cost", 0.0),
+              "iterations": delegate_result.get("design_result", {}).get("iterations", 0),
+          }
+          with open("/tmp/llm_usage.json", "w") as f:
+              json.dump(usage_data, f)
+          # Also save a copy so we can merge with Stage 4 costs later
+          # (resolve.py will overwrite /tmp/llm_usage.json)
+          with open("/tmp/delegate_stages_1_3_usage.json", "w") as f:
+              json.dump(usage_data, f)
+
+          # Save revised design for Stage 4
+          revised_design = delegate_result.get("revised_design", "")
+          if revised_design:
+              with open("/tmp/delegate_revised_design.txt", "w") as f:
+                  f.write(revised_design)
+              print("Revised design saved for Stage 4")
+          else:
+              print("WARNING: No revised design produced — Stage 4 will run without design context")
+
+          # Save revised implementation spec (if design_rounds >= 2) for Stage 4
+          revised_spec = delegate_result.get("revised_spec") or ""
+          if revised_spec:
+              with open("/tmp/delegate_revised_spec.txt", "w") as f:
+                  f.write(revised_spec)
+              print("Revised implementation spec saved for Stage 4")
+
+          # Signal whether Stages 1-3 produced a usable design
+          if not delegate_result.get("design_analysis"):
+              with open("/tmp/delegate_abort.txt", "w") as f:
+                  f.write("Design stage produced no output")
+              print("ABORT: Design stage produced no output")
+          PYEOF
+
+          echo "cost embedded" > /tmp/cost_embedded
+
+      # ===================================================================
+      # Stage 4: Implementation (resolve with revised design as context)
+      # ===================================================================
+      - name: Check if delegate should continue to Stage 4
+        id: check_abort
+        run: |
+          if [[ -f /tmp/delegate_abort.txt ]]; then
+            echo "abort=true" >> "$GITHUB_OUTPUT"
+            echo "Delegate pipeline aborted: $(cat /tmp/delegate_abort.txt)"
+          else
+            echo "abort=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve issue (Stage 4)
+        if: steps.check_abort.outputs.abort != 'true'
+        env:
+          LLM_API_KEY: ${{ steps.apikey.outputs.key }}
+          LLM_MODEL: ${{ needs.parse.outputs.model }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+          GITHUB_USERNAME: ${{ github.repository_owner }}
+          GIT_USERNAME: ${{ github.repository_owner }}
+          E2E_TEST_TOKEN: ${{ secrets.E2E_TEST_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          ISSUE_TYPE: ${{ (github.event.issue.pull_request || github.event.pull_request) && 'pr' || 'issue' }}
+          TARGET_BRANCH: ${{ needs.parse.outputs.target_branch }}
+          TARGET_BRANCH_EXPLICIT: ${{ needs.parse.outputs.target_branch_explicit }}
+          PR_TYPE: ${{ needs.parse.outputs.pr_type }}
+          ON_FAILURE: ${{ needs.parse.outputs.on_failure }}
+          MAX_ITERATIONS: ${{ needs.parse.outputs.delegate_max_iterations }}
+          WRAPUP_ENABLED: ${{ needs.parse.outputs.graceful_wrapup_enabled }}
+          WRAPUP_ITERATION: ${{ needs.parse.outputs.graceful_wrapup_iteration }}
+          STATUS_LOG_INTERVAL: ${{ needs.parse.outputs.status_log_interval }}
+          ALIAS: ${{ needs.parse.outputs.alias }}
+          EXTRA_FILES: ${{ env.RDB_EXTRA_FILES }}
+          EXTRA_INSTRUCTIONS: ${{ needs.parse.outputs.extra_instructions }}
+          MODEL_EXTRA_INSTRUCTIONS: ${{ needs.parse.outputs.model_extra_instructions }}
+          DEBUG_LOGGING: ${{ needs.parse.outputs.debug_logging }}
+          DISTILL_ENABLED: ${{ needs.parse.outputs.distill_enabled }}
+        run: |
+          ISSUE_NUMBER="${{ github.event.issue.number || github.event.pull_request.number }}"
+          ISSUE_TYPE="${{ (github.event.issue.pull_request || github.event.pull_request) && 'pr' || 'issue' }}"
+          TARGET_BRANCH_EXPLICIT="${{ needs.parse.outputs.target_branch_explicit }}"
+
+          if [[ "$ISSUE_TYPE" == "pr" && "$TARGET_BRANCH_EXPLICIT" != "true" ]]; then
+            TARGET_BRANCH=$(gh pr view "$ISSUE_NUMBER" --json baseRefName --jq '.baseRefName')
+            export TARGET_BRANCH
+          fi
+
+          # Pass revised design (and optionally revised implementation spec) from
+          # earlier stages to the resolve agent by appending them to EXTRA_FILES.
+          # resolve.py reads EXTRA_FILES (JSON array of paths) and concatenates
+          # the file contents into the repo_context — that's how design context
+          # actually reaches the resolve agent.
+          EXTRA_FILES=$(python3 -c "
+          import json, os, sys
+          raw = os.environ.get('EXTRA_FILES', '[]') or '[]'
+          files = json.loads(raw)
+          for path in ('/tmp/delegate_revised_design.txt', '/tmp/delegate_revised_spec.txt'):
+              if os.path.exists(path):
+                  files.append(path)
+                  print(f'Appended {path} to EXTRA_FILES', file=sys.stderr)
+          print(json.dumps(files))
+          ")
+          export EXTRA_FILES
+          echo "Resolve EXTRA_FILES: $EXTRA_FILES"
+
+          # Post Stage 4 start comment
+          gh issue comment "$ISSUE_NUMBER" \
+            --repo "${{ github.repository }}" \
+            --body "## 🔨 Delegate Stage 4/6 — Implementation
+
+          Running resolve agent with \`${{ needs.parse.outputs.alias }}\` (\`${{ needs.parse.outputs.model }}\`) to implement the revised design..."
+
+          TIMEOUT_MINUTES="${{ needs.parse.outputs.timeout_minutes }}"
+          TIMEOUT_SECONDS=$((TIMEOUT_MINUTES * 60))
+          echo "Resolver timeout: ${TIMEOUT_MINUTES} minutes"
+
+          timeout --kill-after=60 "$TIMEOUT_SECONDS" \
+            python3 -u .remote-dev-bot/lib/resolve.py
+          RESOLVE_EXIT_CODE=$?
+
+          if [[ $RESOLVE_EXIT_CODE -eq 124 ]]; then
+            echo "::warning::Resolver timed out after ${TIMEOUT_MINUTES} minutes. Cleanup steps will still run."
+          fi
+
+          exit $RESOLVE_EXIT_CODE
+
+      - name: Merge Stage 4 costs
+        if: steps.check_abort.outputs.abort != 'true'
+        run: |
+          # resolve.py overwrites /tmp/llm_usage.json with Stage 4 data.
+          # We saved Stages 1-3 data before Stage 4 ran, so merge them.
+          python3 << 'PYEOF'
+          import json, os
+
+          # After Stage 4, /tmp/llm_usage.json has been overwritten by resolve.py
+          stage4 = {}
+          if os.path.exists("/tmp/llm_usage.json"):
+              with open("/tmp/llm_usage.json") as f:
+                  stage4 = json.load(f)
+
+          # Stages 1-3 data was saved before resolve ran
+          stages_1_3 = {}
+          if os.path.exists("/tmp/delegate_stages_1_3_usage.json"):
+              with open("/tmp/delegate_stages_1_3_usage.json") as f:
+                  stages_1_3 = json.load(f)
+
+          combined = {
+              "input_tokens": stages_1_3.get("input_tokens", 0) + stage4.get("input_tokens", 0),
+              "output_tokens": stages_1_3.get("output_tokens", 0) + stage4.get("output_tokens", 0),
+              "cost": (stages_1_3.get("cost") or 0.0) + (stage4.get("cost") or 0.0),
+              "iterations": stage4.get("iterations", 0),
+          }
+          with open("/tmp/llm_usage.json", "w") as f:
+              json.dump(combined, f)
+          print(f"Merged costs: Stages 1-3 ${stages_1_3.get('cost', 0):.2f} + Stage 4 ${stage4.get('cost', 0):.2f} = ${combined['cost']:.2f}")
+          PYEOF
+
+      - name: Safety-net push
+        if: always()
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+        run: |
+          NO_OP=$(python3 -c "import json,os; d=json.load(open('/tmp/resolve_status.json')) if os.path.exists('/tmp/resolve_status.json') else {}; print('true' if d.get('no_op') else 'false')" 2>/dev/null || echo "false")
+          if [[ "$NO_OP" == "true" ]]; then
+            echo "no_op run — skipping safety-net push"
+            exit 0
+          fi
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "WIP: auto-saved by workflow (agent did not commit before exiting)"
+            echo "Committed uncommitted changes"
+          fi
+          git push origin HEAD 2>/dev/null || echo "Push failed or nothing to push"
+
+      # ===================================================================
+      # Stage 5: Council Code Review (same as build Stage 2)
+      # ===================================================================
+      - name: Run council code review (Stage 5)
+        if: steps.check_abort.outputs.abort != 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+          COUNCIL_MODELS: ${{ needs.parse.outputs.council_models }}
+          GITHUB_REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          PR_URL=$(grep -oE 'https://github\.com/[^/]+/[^/]+/pull/[0-9]+' /tmp/spr_output.log 2>/dev/null | head -1)
+
+          if [[ -z "$PR_URL" ]]; then
+            NO_OP=$(python3 -c "import json; d=json.load(open('/tmp/resolve_status.json')) if __import__('os').path.exists('/tmp/resolve_status.json') else {}; print('true' if d.get('no_op') else 'false')")
+            if [[ "$NO_OP" == "true" ]]; then
+              echo "Agent signaled no_op — no PR to review. Skipping council code review."
+              exit 0
+            fi
+            echo "No PR URL found — resolve may have failed. Posting notice and skipping council code review."
+            gh issue comment "$ISSUE_NUMBER" \
+              --repo "$GITHUB_REPO" \
+              --body "## 🏛️ Delegate Stage 5/6 — Council Code Review
+
+          ⚠️ **Skipped** — the implementation stage did not produce a pull request. Council code review requires a PR to review. See the [workflow run logs]($RUN_URL) for details."
+            exit 0
+          fi
+
+          export PR_URL
+
+          # Post Stage 5 start comment
+          gh issue comment "$ISSUE_NUMBER" \
+            --repo "$GITHUB_REPO" \
+            --body "## 🏛️ Delegate Stage 5/6 — Council Code Review
+
+          Running council code review on the implementation PR..."
+
+          python3 << 'PYEOF'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          sys.path.insert(0, ".remote-dev-bot/lib")
+          from workshop import run_build_council
+
+          github_repo = os.environ["GITHUB_REPO"]
+          github_token = os.environ["GH_TOKEN"]
+          pr_url = os.environ.get("PR_URL", "")
+          issue_number = os.environ["ISSUE_NUMBER"]
+
+          pr_number_match = re.search(r'/pull/(\d+)$', pr_url)
+          if not pr_number_match:
+              print("No PR number found in URL, exiting")
+              sys.exit(0)
+          pr_number = pr_number_match.group(1)
+
+          env = {**os.environ, "GH_TOKEN": github_token}
+
+          pr_json = subprocess.run(
+              ["gh", "api", f"repos/{github_repo}/pulls/{pr_number}"],
+              capture_output=True, text=True, env=env,
+          ).stdout
+          pr_data = json.loads(pr_json)
+          pr_title = pr_data.get("title", "")
+          pr_body = pr_data.get("body", "") or ""
+
+          diff_result = subprocess.run(
+              ["gh", "api", f"repos/{github_repo}/pulls/{pr_number}",
+               "--header", "Accept: application/vnd.github.diff"],
+              capture_output=True, text=True, env=env,
+          )
+          pr_diff = diff_result.stdout[:40000]
+
+          issue_json = subprocess.run(
+              ["gh", "api", f"repos/{github_repo}/issues/{issue_number}"],
+              capture_output=True, text=True, env=env,
+          ).stdout
+          issue_data = json.loads(issue_json)
+          issue_title = issue_data.get("title", "")
+          issue_body_text = issue_data.get("body", "") or ""
+
+          council_models = json.loads(os.environ.get("COUNCIL_MODELS", "[]") or "[]")
+          council_extra_instructions = "${{ needs.parse.outputs.extra_instructions }}"
+
+          def post_pr_comment(body):
+              proc = subprocess.run(
+                  ["gh", "pr", "comment", pr_number,
+                   "--repo", github_repo,
+                   "--body", body],
+                  env=env,
+                  capture_output=True, text=True,
+              )
+              if proc.returncode != 0:
+                  print(f"Warning: failed to post PR comment: {proc.stderr}", file=sys.stderr)
+
+          build_result = run_build_council(
+              council_models=council_models,
+              issue_title=issue_title,
+              issue_body=issue_body_text,
+              pr_title=pr_title,
+              pr_body=pr_body,
+              pr_diff=pr_diff,
+              extra_instructions=council_extra_instructions,
+              post_comment_fn=post_pr_comment,
+          )
+
+          # Merge council usage into aggregate
+          existing = {}
+          if os.path.exists("/tmp/llm_usage.json"):
+              with open("/tmp/llm_usage.json") as f:
+                  existing = json.load(f)
+
+          combined = {
+              "input_tokens": existing.get("input_tokens", 0) + build_result["total_input_tokens"],
+              "output_tokens": existing.get("output_tokens", 0) + build_result["total_output_tokens"],
+              "cost": (existing.get("cost") or 0.0) + build_result["total_cost"],
+              "iterations": existing.get("iterations", 0),
+          }
+          with open("/tmp/llm_usage.json", "w") as f:
+              json.dump(combined, f)
+
+          # Save council results for Stage 6
+          reviews = []
+          for cr in build_result.get("council_results", []):
+              reviews.append({
+                  "model_alias": cr.get("model_alias", ""),
+                  "review": cr.get("review", ""),
+              })
+          with open("/tmp/delegate_code_reviews.json", "w") as f:
+              json.dump(reviews, f)
+          PYEOF
+
+      # ===================================================================
+      # Stage 6: Agentic Code Revision
+      #
+      # Re-invokes resolve.py against the existing PR branch from Stage 4,
+      # with the Stage 5 council code reviews injected via EXTRA_FILES. The
+      # agent reads the reviews, decides what's worth applying, edits the
+      # code, and commits to the same branch. This replaces the earlier
+      # one-shot "revision plan" LLM call — now the agent actually applies
+      # the revisions instead of just describing them.
+      # ===================================================================
+      - name: Run agentic code revision (Stage 6)
+        if: steps.check_abort.outputs.abort != 'true'
+        env:
+          LLM_API_KEY: ${{ steps.apikey.outputs.key }}
+          LLM_MODEL: ${{ needs.parse.outputs.model }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+          GITHUB_USERNAME: ${{ github.repository_owner }}
+          GIT_USERNAME: ${{ github.repository_owner }}
+          E2E_TEST_TOKEN: ${{ secrets.E2E_TEST_TOKEN }}
+          TARGET_BRANCH: ${{ needs.parse.outputs.target_branch }}
+          TARGET_BRANCH_EXPLICIT: ${{ needs.parse.outputs.target_branch_explicit }}
+          PR_TYPE: ${{ needs.parse.outputs.pr_type }}
+          ON_FAILURE: ${{ needs.parse.outputs.on_failure }}
+          MAX_ITERATIONS: ${{ needs.parse.outputs.delegate_max_iterations }}
+          WRAPUP_ENABLED: ${{ needs.parse.outputs.graceful_wrapup_enabled }}
+          WRAPUP_ITERATION: ${{ needs.parse.outputs.graceful_wrapup_iteration }}
+          STATUS_LOG_INTERVAL: ${{ needs.parse.outputs.status_log_interval }}
+          ALIAS: ${{ needs.parse.outputs.alias }}
+          EXTRA_FILES: ${{ env.RDB_EXTRA_FILES }}
+          EXTRA_INSTRUCTIONS: ${{ needs.parse.outputs.extra_instructions }}
+          MODEL_EXTRA_INSTRUCTIONS: ${{ needs.parse.outputs.model_extra_instructions }}
+          DEBUG_LOGGING: ${{ needs.parse.outputs.debug_logging }}
+          DISTILL_ENABLED: ${{ needs.parse.outputs.distill_enabled }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          PR_URL=$(grep -oE 'https://github\.com/[^/]+/[^/]+/pull/[0-9]+' /tmp/spr_output.log 2>/dev/null | head -1)
+
+          if [[ -z "$PR_URL" || ! -f /tmp/delegate_code_reviews.json ]]; then
+            echo "No PR or no code reviews — skipping Stage 6"
+            exit 0
+          fi
+
+          PR_NUMBER=$(echo "$PR_URL" | grep -oE '[0-9]+$')
+          if [[ -z "$PR_NUMBER" ]]; then
+            echo "Could not extract PR number from $PR_URL — skipping Stage 6"
+            exit 0
+          fi
+
+          # Format the Stage 5 council reviews as a markdown file so the
+          # revision agent can read them via EXTRA_FILES (resolve.py concatenates
+          # every file in EXTRA_FILES into repo_context).
+          python3 << 'PYEOF'
+          import json
+          with open("/tmp/delegate_code_reviews.json") as f:
+              reviews = json.load(f)
+          lines = [
+              "# Council Code Reviews",
+              "",
+              "The pull request you just checked out was reviewed by multiple models.",
+              "Read each review, use judgement to decide what's worth acting on, and",
+              "apply the fixes. You may disagree with a reviewer — don't mechanically",
+              "apply every suggestion; weigh them against the original design and spec.",
+              "When done, commit and call finish().",
+              "",
+          ]
+          for r in reviews:
+              alias = r.get("model_alias", "(unknown)")
+              lines.append(f"## Review by {alias}")
+              lines.append("")
+              lines.append(r.get("review", ""))
+              lines.append("")
+              lines.append("---")
+              lines.append("")
+          with open("/tmp/delegate_code_reviews.md", "w") as f:
+              f.write("\n".join(lines))
+          PYEOF
+
+          # Save Stages 1-5 cost totals before resolve.py overwrites
+          # /tmp/llm_usage.json with the Stage 6 numbers.
+          if [[ -f /tmp/llm_usage.json ]]; then
+            cp /tmp/llm_usage.json /tmp/delegate_stages_1_5_usage.json
+          fi
+
+          # Append the code reviews (and earlier design/spec artifacts) to
+          # EXTRA_FILES so resolve.py surfaces them as extra context for the
+          # revision agent.
+          EXTRA_FILES=$(python3 -c "
+          import json, os, sys
+          raw = os.environ.get('EXTRA_FILES', '[]') or '[]'
+          files = json.loads(raw)
+          for path in ('/tmp/delegate_revised_design.txt',
+                       '/tmp/delegate_revised_spec.txt',
+                       '/tmp/delegate_code_reviews.md'):
+              if os.path.exists(path):
+                  files.append(path)
+                  print(f'Appended {path}', file=sys.stderr)
+          print(json.dumps(files))
+          ")
+          export EXTRA_FILES
+          echo "Stage 6 EXTRA_FILES: $EXTRA_FILES"
+
+          # Redirect resolve.py at the existing PR branch: when ISSUE_TYPE=pr,
+          # resolve.py does `gh pr checkout $ISSUE_NUMBER`, commits on that
+          # branch, and (on finish) posts a success comment on the PR.
+          export ISSUE_NUMBER="$PR_NUMBER"
+          export ISSUE_TYPE=pr
+
+          gh pr comment "$PR_NUMBER" \
+            --repo "${{ github.repository }}" \
+            --body "## 🔄 Delegate Stage 6/6 — Agentic Code Revision
+
+          Running resolve agent with \`${{ needs.parse.outputs.alias }}\` (\`${{ needs.parse.outputs.model }}\`) to apply council code review feedback to this PR..."
+
+          TIMEOUT_MINUTES="${{ needs.parse.outputs.timeout_minutes }}"
+          TIMEOUT_SECONDS=$((TIMEOUT_MINUTES * 60))
+          echo "Stage 6 resolver timeout: ${TIMEOUT_MINUTES} minutes"
+
+          timeout --kill-after=60 "$TIMEOUT_SECONDS" \
+            python3 -u .remote-dev-bot/lib/resolve.py
+          STAGE6_EXIT_CODE=$?
+
+          if [[ $STAGE6_EXIT_CODE -eq 124 ]]; then
+            echo "::warning::Stage 6 resolver timed out after ${TIMEOUT_MINUTES} minutes. Cleanup steps will still run."
+          fi
+
+          exit $STAGE6_EXIT_CODE
+
+      - name: Merge Stage 6 costs
+        if: steps.check_abort.outputs.abort != 'true'
+        run: |
+          # resolve.py overwrites /tmp/llm_usage.json with Stage 6 numbers.
+          # Stages 1-5 totals were saved to delegate_stages_1_5_usage.json
+          # just before Stage 6 ran. Combine them into the final cost.
+          python3 << 'PYEOF'
+          import json, os
+
+          stage6 = {}
+          if os.path.exists("/tmp/llm_usage.json"):
+              with open("/tmp/llm_usage.json") as f:
+                  stage6 = json.load(f)
+
+          prior = {}
+          if os.path.exists("/tmp/delegate_stages_1_5_usage.json"):
+              with open("/tmp/delegate_stages_1_5_usage.json") as f:
+                  prior = json.load(f)
+
+          combined = {
+              "input_tokens": prior.get("input_tokens", 0) + stage6.get("input_tokens", 0),
+              "output_tokens": prior.get("output_tokens", 0) + stage6.get("output_tokens", 0),
+              "cost": (prior.get("cost") or 0.0) + (stage6.get("cost") or 0.0),
+              # Sum Stage 4 + Stage 6 code-writing iterations for the final
+              # display. Both loops share the same delegate_max_iterations cap,
+              # so the raw sum isn't meant to be compared against that cap —
+              # it's a "total code-writing iterations across the pipeline".
+              "iterations": prior.get("iterations", 0) + stage6.get("iterations", 0),
+          }
+          with open("/tmp/llm_usage.json", "w") as f:
+              json.dump(combined, f)
+          print(f"Merged costs: prior ${prior.get('cost', 0):.2f} + Stage 6 ${stage6.get('cost', 0):.2f} = ${combined['cost']:.2f}")
+          PYEOF
+
+      # ===================================================================
+      # Post-pipeline: result comment + cost reporting
+      # ===================================================================
+      - name: Post result comment
+        if: always()
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+        run: |
+          ISSUE_NUMBER=${{ github.event.issue.number || github.event.pull_request.number }}
+          ON_FAILURE="${{ needs.parse.outputs.on_failure }}"
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          ALIAS="${{ needs.parse.outputs.alias }}"
+          MODEL="${{ needs.parse.outputs.model }}"
+
+          ELAPSED=$(( $(date +%s) - $(cat /tmp/start_time 2>/dev/null || date +%s) ))
+          ELAPSED_FMT=$(python3 -c "s=${ELAPSED}; print(f'{s//60}m {s%60}s' if s >= 60 else f'{s}s')")
+          if [ -f /tmp/llm_usage.json ]; then
+            read INPUT_TOKENS OUTPUT_TOKENS COST ITERATIONS < <(python3 -c "
+          import json
+          d = json.load(open('/tmp/llm_usage.json'))
+          print(d.get('input_tokens', 0), d.get('output_tokens', 0), d.get('cost') or 0, d.get('iterations', 0))
+          ")
+          else
+            INPUT_TOKENS=0; OUTPUT_TOKENS=0; COST=0; ITERATIONS=0
+          fi
+          DELEGATE_MAX_ITER="${{ needs.parse.outputs.delegate_max_iterations }}"
+          ITERATIONS_FMT=$(python3 -c "
+          max_i = '${DELEGATE_MAX_ITER}'
+          iters = '${ITERATIONS}'
+          print(f'{iters} / {max_i}' if max_i.isdigit() and int(max_i) > 0 else iters)
+          ")
+          ROUNDED=$(python3 -c "import math; print(f'{math.ceil(float(\"${COST:-0}\") * 100) / 100:.2f}')")
+          IFS=$'\t' read INPUT_TOKENS_FMT OUTPUT_TOKENS_FMT < <(python3 -c "
+          def fmt(n):
+              if n >= 1_000_000:
+                  v = n / 1_000_000
+                  return f'{round(v)}M' if v >= 10 else f'{round(v, 1)}M'
+              elif n >= 1_000:
+                  v = n / 1_000
+                  return f'{round(v)}K' if v >= 10 else f'{round(v, 1)}K'
+              return str(n)
+          print(fmt(${INPUT_TOKENS}), fmt(${OUTPUT_TOKENS}), sep='\t')
+          ")
+
+          # Check pipeline result
+          PR_URL=$(grep -oE 'https://github\.com/[^/]+/[^/]+/pull/[0-9]+' /tmp/spr_output.log 2>/dev/null | head -1)
+
+          if [[ -f /tmp/delegate_abort.txt ]]; then
+            ABORT_REASON=$(cat /tmp/delegate_abort.txt)
+            {
+              echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
+              echo ""
+              echo "### ⚠️ Delegate pipeline aborted"
+              echo ""
+              echo "**Reason:** ${ABORT_REASON}"
+              echo ""
+              echo "See the [workflow run logs]($RUN_URL) for full details."
+              echo ""
+              echo "### 💰 Cost"
+              echo ""
+              echo "| Metric | Value |"
+              echo "|--------|-------|"
+              echo "| Time | ${ELAPSED_FMT} |"
+              echo "| Iterations | ${ITERATIONS_FMT} |"
+              echo "| Input | ${INPUT_TOKENS_FMT} tokens |"
+              echo "| Output | ${OUTPUT_TOKENS_FMT} tokens |"
+              printf "| **Cost** | **\$%s** |\n" "$ROUNDED"
+            } > /tmp/delegate_result_comment.md
+          elif [[ -n "$PR_URL" ]]; then
+            {
+              echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
+              echo ""
+              echo "### ✅ Delegate pipeline complete"
+              echo ""
+              echo "**PR:** ${PR_URL}"
+              echo ""
+              echo "The full design-to-implementation cycle is complete:"
+              echo "1. ✅ Design exploration"
+              echo "2. ✅ Council design review"
+              echo "3. ✅ Design revision"
+              echo "4. ✅ Implementation (resolve)"
+              echo "5. ✅ Council code review"
+              echo "6. ✅ Code revision plan"
+              echo ""
+              echo "See the [workflow run logs]($RUN_URL) for full details."
+              echo ""
+              echo "### 💰 Cost"
+              echo ""
+              echo "| Metric | Value |"
+              echo "|--------|-------|"
+              echo "| Time | ${ELAPSED_FMT} |"
+              echo "| Iterations | ${ITERATIONS_FMT} |"
+              echo "| Input | ${INPUT_TOKENS_FMT} tokens |"
+              echo "| Output | ${OUTPUT_TOKENS_FMT} tokens |"
+              printf "| **Cost** | **\$%s** |\n" "$ROUNDED"
+            } > /tmp/delegate_result_comment.md
+          else
+            {
+              echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
+              echo ""
+              echo "### ⚠️ Delegate pipeline did not produce a PR"
+              echo ""
+              echo "The implementation stage did not create a pull request."
+              echo ""
+              echo "See the [workflow run logs]($RUN_URL) for full details."
+              echo ""
+              echo "### 💰 Cost"
+              echo ""
+              echo "| Metric | Value |"
+              echo "|--------|-------|"
+              echo "| Time | ${ELAPSED_FMT} |"
+              echo "| Iterations | ${ITERATIONS_FMT} |"
+              echo "| Input | ${INPUT_TOKENS_FMT} tokens |"
+              echo "| Output | ${OUTPUT_TOKENS_FMT} tokens |"
+              printf "| **Cost** | **\$%s** |\n" "$ROUNDED"
+            } > /tmp/delegate_result_comment.md
+          fi
+
+          gh issue comment "$ISSUE_NUMBER" \
+            --repo "${{ github.repository }}" \
+            --body-file /tmp/delegate_result_comment.md
+          echo "cost embedded" > /tmp/cost_embedded
+
+      - name: Assign triggerer to PR
+        if: needs.parse.outputs.assign_pr == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+        run: |
+          PR_URL=$(grep -oE 'https://github\.com/[^/]+/[^/]+/pull/[0-9]+' /tmp/spr_output.log | head -1)
+          if [ -z "$PR_URL" ]; then
+            echo "Could not find PR URL in send_pull_request output, skipping assignment"
+            exit 0
+          fi
+          PR_NUMBER=$(echo "$PR_URL" | grep -oE '[0-9]+$')
+          gh pr edit "$PR_NUMBER" --repo "${{ github.repository }}" \
+            --add-assignee "${{ github.event.comment.user.login }}"
+
+      - name: Append cost to PR
+        if: >-
+          always() &&
+          !(github.event.issue.pull_request || github.event.pull_request)
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+        run: |
+          PR_URL=$(grep -oE 'https://github\.com/[^/]+/[^/]+/pull/[0-9]+' /tmp/spr_output.log 2>/dev/null | head -1)
+          if [ -z "$PR_URL" ]; then
+            echo "No PR URL found — skipping cost append"
+            exit 0
+          fi
+
+          ALIAS="${{ needs.parse.outputs.alias }}"
+          MODEL="${{ needs.parse.outputs.model }}"
+          ELAPSED=$(( $(date +%s) - $(cat /tmp/start_time 2>/dev/null || date +%s) ))
+
+          python3 << PYEOF
+          import json, math, os
+
+          elapsed = ${ELAPSED}
+          alias = "${ALIAS}"
+          model = "${MODEL}"
+
+          usage = {}
+          if os.path.exists("/tmp/llm_usage.json"):
+              with open("/tmp/llm_usage.json") as f:
+                  usage = json.load(f)
+
+          inp = usage.get("input_tokens", 0)
+          out = usage.get("output_tokens", 0)
+          cost = usage.get("cost") or 0.0
+          iters = usage.get("iterations", 0)
+
+          def _fmt(n):
+              if n >= 1_000_000:
+                  v = n / 1_000_000
+                  return f'{round(v)}M' if v >= 10 else f'{round(v, 1)}M'
+              elif n >= 1_000:
+                  v = n / 1_000
+                  return f'{round(v)}K' if v >= 10 else f'{round(v, 1)}K'
+              return str(n)
+
+          elapsed_fmt = f'{elapsed // 60}m {elapsed % 60}s' if elapsed >= 60 else f'{elapsed}s'
+          rounded = math.ceil(cost * 100) / 100
+
+          rows = [
+              ('Time', elapsed_fmt),
+              ('Iterations', str(iters)),
+              ('Input', f'{_fmt(inp)} tokens'),
+              ('Output', f'{_fmt(out)} tokens'),
+              ('**Cost**', f'**\${rounded:.2f}**'),
+          ]
+          _tbl = ['---', '', '### 💰 Cost', '', '| Metric | Value |', '|--------|-------|']
+          _tbl += [f'| {k} | {v} |' for k, v in rows]
+          open('/tmp/cost_table.txt', 'w').write('\n'.join(_tbl))
+          PYEOF
+
+          if [ ! -f /tmp/cost_table.txt ]; then
+            echo "Cost table generation failed — fallback step will handle it"
+            exit 0
+          fi
+
+          CURRENT_BODY=$(gh pr view "$PR_URL" --json body --jq '.body' 2>/dev/null || echo "")
+          COST_TABLE=$(cat /tmp/cost_table.txt)
+          printf '%s\n\n%s\n' "$CURRENT_BODY" "$COST_TABLE" > /tmp/pr_new_body.txt
+
+          gh pr edit "$PR_URL" --body-file /tmp/pr_new_body.txt
+          echo "cost embedded" > /tmp/cost_embedded
+          echo "Cost table appended to PR $PR_URL"
+
+      - name: Post cost comment (fallback)
+        if: always()
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RDB_PAT_TOKEN || github.token }}
+        run: |
+          if [ -f /tmp/cost_embedded ]; then
+            echo "Cost already reported — skipping fallback"
+            exit 0
+          fi
+          ISSUE_NUMBER=${{ github.event.issue.number || github.event.pull_request.number }}
+          MODEL="${{ needs.parse.outputs.model }}"
+          ALIAS="${{ needs.parse.outputs.alias }}"
+          ELAPSED=$(( $(date +%s) - $(cat /tmp/start_time 2>/dev/null || date +%s) ))
+          ELAPSED_FMT=$(python3 -c "s=${ELAPSED}; print(f'{s//60}m {s%60}s' if s >= 60 else f'{s}s')")
+          if [ -f /tmp/llm_usage.json ]; then
+            read INPUT_TOKENS OUTPUT_TOKENS COST ITERATIONS < <(python3 -c "
+          import json
+          d = json.load(open('/tmp/llm_usage.json'))
+          print(d.get('input_tokens', 0), d.get('output_tokens', 0), d.get('cost') or 0, d.get('iterations', 0))
+          ")
+          else
+            INPUT_TOKENS=0; OUTPUT_TOKENS=0; COST=0; ITERATIONS=0
+          fi
+          DELEGATE_MAX_ITER="${{ needs.parse.outputs.delegate_max_iterations }}"
+          ITERATIONS_FMT=$(python3 -c "
+          max_i = '${DELEGATE_MAX_ITER}'
+          iters = '${ITERATIONS}'
+          print(f'{iters} / {max_i}' if max_i.isdigit() and int(max_i) > 0 else iters)
+          ")
+          ROUNDED=$(python3 -c "import math; print(f'{math.ceil(float(\"${COST:-0}\") * 100) / 100:.2f}')")
+          IFS=$'\t' read INPUT_TOKENS_FMT OUTPUT_TOKENS_FMT < <(python3 -c "
+          def fmt(n):
+              if n >= 1_000_000:
+                  v = n / 1_000_000
+                  return f'{round(v)}M' if v >= 10 else f'{round(v, 1)}M'
+              elif n >= 1_000:
+                  v = n / 1_000
+                  return f'{round(v)}K' if v >= 10 else f'{round(v, 1)}K'
+              return str(n)
+          print(fmt(${INPUT_TOKENS}), fmt(${OUTPUT_TOKENS}), sep='\t')
+          ")
+          {
+            echo "🤖 **Model:** \`${ALIAS}\` (\`${MODEL}\`)"
+            echo ""
+            echo "⚠️ Delegate pipeline did not complete — partial cost:"
             echo ""
             echo "### 💰 Cost"
             echo ""

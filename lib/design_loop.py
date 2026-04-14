@@ -193,7 +193,10 @@ DEFAULT_SYSTEM_PROMPT = (
     "focus on architecture: components, data flow, key interfaces. Do NOT write implementation-level code.\n"
     "- If the issue is an **implementation spec** (e.g., specific function signatures, config schemas), "
     "go deeper: file-level changes, function signatures, edge cases, test strategy.\n"
-    "- If the issue is a **bug report**, focus on root-cause analysis and the minimal fix.\n\n"
+    "- If the issue is a **bug report**, focus on root-cause analysis and the minimal fix.\n"
+    "- If the issue is an **exploratory question** (e.g., feasibility assessment, data availability, "
+    "'is X possible?'), focus on answering the question directly. Explore the codebase and data as needed, "
+    "give a clear answer, and skip the implementation-plan scaffolding.\n\n"
     "Match the level of detail the issue author is asking for — don't over-specify when they want boxes-and-arrows, "
     "and don't under-specify when they want an implementation plan."
 )
@@ -257,11 +260,11 @@ def run_design_loop(
 
     # Import context trimming helper
     try:
-        from context import trim_tool_results
+        from context import trim_tool_results, completion_with_retries
     except ImportError:
         # Fallback: might be running from a different directory
         sys.path.insert(0, os.path.dirname(__file__))
-        from context import trim_tool_results
+        from context import trim_tool_results, completion_with_retries
 
     if system_prompt is None:
         system_prompt = DEFAULT_SYSTEM_PROMPT
@@ -284,6 +287,8 @@ def run_design_loop(
     total_input_tokens = 0
     total_output_tokens = 0
     total_cost = 0.0
+    total_cache_read_tokens = 0
+    total_cache_creation_tokens = 0
     final_analysis = None
     last_response = None
     wrapup_injected = False
@@ -292,7 +297,8 @@ def run_design_loop(
     for iteration in range(max_iterations):
         print(f"=== Iteration {iteration + 1}/{max_iterations} ===")
 
-        response = litellm_completion(
+        response = completion_with_retries(
+            litellm_completion,
             model=model,
             messages=messages,
             tools=TOOLS,
@@ -304,6 +310,11 @@ def run_design_loop(
         if usage:
             total_input_tokens += getattr(usage, "prompt_tokens", 0)
             total_output_tokens += getattr(usage, "completion_tokens", 0)
+            # Prompt caching token details (normalized by LiteLLM across providers)
+            prompt_details = getattr(usage, "prompt_tokens_details", None)
+            if prompt_details:
+                total_cache_read_tokens += getattr(prompt_details, "cached_tokens", 0) or 0
+                total_cache_creation_tokens += getattr(prompt_details, "cache_creation_input_tokens", 0) or 0
         cost = getattr(response, "_hidden_params", {}).get("response_cost", None)
         if cost:
             total_cost += cost
@@ -330,7 +341,12 @@ def run_design_loop(
             except json.JSONDecodeError:
                 arguments = {}
 
-            print(f"  Tool: {tool_name}({list(arguments.keys())})")
+            if tool_name == "bash":
+                print(f"  Tool: bash({arguments.get('command', '')[:80]!r})")
+            elif tool_name in ("read_file", "grep", "finish"):
+                print(f"  Tool: {tool_name}({arguments})")
+            else:
+                print(f"  Tool: {tool_name}({list(arguments.keys())})")
             result = execute_tool(tool_name, arguments)
 
             if tool_name == "submit_analysis":
@@ -377,6 +393,8 @@ def run_design_loop(
         "output_tokens": total_output_tokens,
         "cost": total_cost,
         "iterations": (iteration + 1) if max_iterations > 0 else 0,
+        "cache_read_tokens": total_cache_read_tokens,
+        "cache_creation_tokens": total_cache_creation_tokens,
     }
 
 
