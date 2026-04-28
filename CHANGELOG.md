@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.9.0 — Model lineup refresh (2026)
+
+- **Model updates**: Audited and refreshed all model aliases in `remote-dev-bot.yaml`:
+  - `claude-large`: updated from `anthropic/claude-opus-4-6` to `anthropic/claude-opus-4-7` (latest Opus)
+  - `claude-small`: `anthropic/claude-sonnet-4-6` (unchanged — already current)
+  - `gpt-small`: `openai/gpt-5.4-mini` (unchanged — already current)
+  - `gpt-large`: `openai/gpt-5.4` (unchanged — already current)
+  - `gemini-small`: `gemini/gemini-2.5-flash` (unchanged — already current)
+  - `gemini-large`: `gemini/gemini-2.5-pro` (unchanged — already current)
+  - LiteLLM pricing verified for all model IDs.
+
+**Breaking changes:** None. All alias names (`claude-small`, `claude-large`, etc.) are preserved.
+
+
 ## v0.8.0 — Workshop mode, build mode, and context compaction (Mar 2026)
 
 - **Workshop mode** (`/agent-workshop`): Two-stage multi-model design council.
